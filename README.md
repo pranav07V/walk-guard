@@ -16,6 +16,13 @@ A lightweight, zero-dependency Windows 11 desktop app (Python 3.11 + Tkinter + n
   - Once 15 minutes pass cleanly, it enters **Awaiting Return** and waits until you actually come back to your laptop before resetting the 30-minute work timer.
 - **"Later (+15 min)" (Snooze Tracking)**:
   - Logs your +15m request, reminds you after 15 minutes, and tracks whether you then walk, ask for another +15m, or say **No** (which logs it and resets the 30-minute work timer).
+- **Knows when you're away or busy**:
+  - **Locked screen (Win+L) or sleep**: the work timer stops; away for at least a walk's length counts as a break and a fresh timer starts when you're back.
+  - **Idle with the screen unlocked**: reminders wait, and when you return it asks whether you took a walk, were away, or were here all along (reading / watching).
+  - **Calls & presentations** (mic/camera in use, presentation mode, full-screen games): the timer keeps counting, but the reminder waits until it's over — then tells you how long you've been sitting.
+  - **Working hours** (optional): no timer outside your hours; a fresh one starts when your day begins.
+  - Unanswered reminders re-chime every few minutes while you're at the desk, and the timer survives restarts and reboots (even mid-walk).
+- **Daily goal & weekly recap**: set a walks-per-day goal; get a notification when you hit it and a short summary of last week every Monday.
 - **Daily Heatmap & Analytics**:
   - **26-week GitHub-style heatmap** with hover tooltips, click-to-inspect daily logs, and red dot indicators on days with broken promises.
   - **Honesty Analytics**: Honesty Rate %, Honest Walks, Said "Now" But Didn't (plus average time before caving), Snooze follow-through breakdown, 14-day bar chart, streaks, and one-click CSV export.
