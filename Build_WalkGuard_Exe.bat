@@ -1,8 +1,20 @@
 @echo off
+rem Always build from this folder, even when started "as administrator".
+cd /d "%~dp0"
 echo ================================================
 echo   WalkGuard - Windows 11 App Builder (.exe)
 echo ================================================
 echo.
+rem A running copy locks dist\WalkGuard.exe, and the build would fail at the very end.
+if exist "dist\WalkGuard.exe" (
+    2>nul (>>"dist\WalkGuard.exe" call ) || (
+        echo WalkGuard.exe is still running. Right-click its tray icon, choose
+        echo "Quit WalkGuard", then run this again.
+        pause
+        exit /b 1
+    )
+)
+
 echo [1/3] Installing pystray, pillow, and pyinstaller...
 python -m pip install --upgrade pystray pillow pyinstaller
 if errorlevel 1 (

@@ -1,10 +1,14 @@
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import json
+import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Load WalkGuard.py as a module cleanly
 MODULE_PATH = Path(__file__).resolve().parent / "WalkGuard.py"
@@ -216,7 +220,7 @@ class TestWalkGuardEngine(unittest.TestCase):
 
     def test_sleep_during_work_is_a_natural_break_not_a_reminder(self) -> None:
         self.run_for(10 * 60)
-        self.clock.advance(8 * 60 * 60)  # lid closed overnight
+        self.clock.advance(60 * 60)  # lid closed over lunch
         self.assertEqual(self.engine.tick(), "natural_break_reset")
         self.assertEqual(self.engine.state, wg.STATE_WORK)
         self.assertAlmostEqual(self.engine.remaining_seconds(), 30 * 60, delta=2)
@@ -546,6 +550,345 @@ class TestWalkGuardEngine(unittest.TestCase):
         self.assertEqual(wg.fmt_duration_short(90 * 60), "1h 30m")
         demo = wg.AppSettings(demo_mode=True)
         self.assertEqual(demo.walk_label(), "18s")
+
+
+    # ---- walk credit: hours away from the laptop aren't hours of walking
+
+    def with_settings(self, **changes):
+        return wg.AppSettings(**{**self.settings.__dict__, **changes})
+
+    def test_overnight_absence_after_a_walk_is_not_all_walk_minutes(self) -> None:
+        self.engine.choose_walk_now()
+        self.assertEqual(self.run_for(15 * 60), "walk_verified_waiting_return")
+        self.clock.advance(14 * 3600)  # went home after the walk
+        self.idle.val = 0.0
+        self.assertEqual(self.engine.tick(), "user_returned_reset_work")
+        self.assertEqual(self.db.get_analytics_summary()["total_walk_minutes"], 60)
+        self.assertGreater(self.engine.last_return_info["away_seconds"], 14 * 3600)
+
+    def test_walk_finished_during_sleep_is_dated_when_it_finished(self) -> None:
+        self.engine.choose_walk_now()
+        self.clock.advance(3 * 86400)  # lid closed on the way out, opened 3 days later
+        self.assertEqual(self.engine.tick(), "walk_verified_waiting_return")
+        ev = self.db.get_recent_events()[0]
+        self.assertLess(ev["date_str"], (dt.date.today() - dt.timedelta(days=1)).isoformat())
+        self.assertLessEqual(ev["away_seconds"], 3600)
+
+    def test_overnight_sleep_is_not_logged_as_a_break(self) -> None:
+        self.run_for(60)
+        self.clock.advance(10 * 3600)
+        self.assertEqual(self.engine.tick(), "natural_break_reset")
+        self.assertEqual(self.db.count_events(), 0)
+
+    def test_overnight_unlocked_idle_starts_fresh_without_asking(self) -> None:
+        self.idle.val = 0.0
+        self.run_for(60)
+        self.idle.val = 1000.0
+        self.run_for(1)
+        self.assertTrue(self.engine.maybe_away)
+        for _ in range(20):  # 15 h, in steps short enough not to look like sleep
+            self.engine._away_started_at -= 45 * 60
+        self.idle.val = 0.0
+        self.assertEqual(self.run_for(1), "natural_break_reset")
+        self.assertEqual(self.engine.state, wg.STATE_WORK)
+
+    # ---- walks: lock screen, short walks
+
+    def test_input_on_the_lock_screen_is_not_cheating_or_a_return(self) -> None:
+        self.engine.choose_walk_now()
+        self.run_for(30)
+        self.locked = True
+        self.idle.val = 0.0  # something resting on the mouse
+        self.assertEqual(self.run_for(15 * 60), "walk_verified_waiting_return")
+        self.assertIsNone(self.run_for(10))  # still at the lock screen: not back yet
+        self.locked = False
+        self.assertEqual(self.run_for(1), "user_returned_reset_work")
+
+    def test_short_walk_cannot_be_swallowed_by_grace_or_allowance(self) -> None:
+        self.engine = self.make_engine(
+            self.with_settings(walk_minutes=1, grace_seconds=300, cheat_threshold_seconds=300))
+        self.engine.choose_walk_now()
+        self.idle.val = 0.0  # typing the whole time
+        self.assertEqual(self.run_for(60), "caught_using_laptop")
+
+    # ---- popups that are left unanswered
+
+    def _get_caught(self) -> None:
+        self.engine.choose_walk_now()
+        self.idle.val = 0.0
+        self.assertEqual(self.run_for(60), "caught_using_laptop")
+
+    def test_unanswered_caught_popup_renags_and_recovers_after_a_break(self) -> None:
+        self._get_caught()
+        self.assertEqual(self.run_for(5 * 60), "renag")
+        self.clock.advance(3600)
+        self.assertEqual(self.engine.tick(), "natural_break_reset")
+        self.assertEqual(self.engine.state, wg.STATE_WORK)
+
+    def test_unanswered_away_popup_then_locked_break_counts_it_all_once(self) -> None:
+        self.idle.val = 0.0
+        self.run_for(60)
+        self.go_idle(16 * 60)
+        self.idle.val = 0.0
+        self.assertEqual(self.run_for(1), "show_away_prompt")
+        self.locked = True
+        self.assertIsNone(self.go_idle(20 * 60))
+        self.locked = False
+        self.idle.val = 0.0
+        self.assertEqual(self.run_for(1), "natural_break_reset")
+        events = self.db.get_recent_events()
+        self.assertEqual([e["outcome"] for e in events], [wg.OUTCOME_AWAY_BREAK])
+        self.assertAlmostEqual(events[0]["away_seconds"], 36 * 60, delta=5)
+
+    def test_bumped_mouse_does_not_hide_a_long_locked_break(self) -> None:
+        self.idle.val = 0.0
+        self.run_for(28 * 60)
+        self.locked = True
+        for _ in range(4):  # locked for 40 min, desk bumped every 10
+            self.idle.val = 0.0
+            self.assertIsNone(self.go_idle(10 * 60))
+        self.locked = False
+        self.idle.val = 0.0
+        self.assertEqual(self.run_for(1), "natural_break_reset")
+
+    # ---- calls
+
+    def test_stuck_call_is_not_reported_as_just_ended(self) -> None:
+        self.idle.val = 0.0
+        self.busy = "call|Stuck"
+        self.assertEqual(
+            self.run_for(int(wg.WalkEngine.BUSY_MAX_HOLD_SECONDS) + 10), "show_initial_prompt")
+        self.assertIsNone(self.engine.prompt_context["held_for"])
+
+    def test_turning_off_call_hold_mid_call_does_not_claim_it_ended(self) -> None:
+        self.idle.val = 0.0
+        self.busy = "call|Teams"
+        self.run_for(31 * 60)
+        self.assertEqual(self.engine.reminder_held, "busy")
+        self.engine.apply_settings(self.with_settings(hold_during_calls=False))
+        self.assertEqual(self.run_for(1), "show_initial_prompt")
+        self.assertIsNone(self.engine.prompt_context["held_for"])
+
+    def test_longer_interval_clears_a_held_reminder(self) -> None:
+        self.idle.val = 0.0
+        self.busy = "call|Teams"
+        self.run_for(31 * 60)
+        self.engine.apply_settings(self.with_settings(work_minutes=60))
+        self.assertIsNone(self.engine.reminder_held)
+        self.assertGreater(self.engine.remaining_seconds(), 28 * 60)
+
+    # ---- working hours
+
+    def test_overnight_shift_belongs_to_the_day_it_started(self) -> None:
+        st = wg.AppSettings(working_hours_enabled=True, work_day_start="22:00",
+                            work_day_end="06:00", weekdays_only=True)
+        self.assertFalse(st.is_outside_working_hours(dt.datetime(2026, 12, 19, 2, 0)))  # Fri night -> Sat 02:00
+        self.assertTrue(st.is_outside_working_hours(dt.datetime(2026, 12, 21, 2, 0)))   # Sun night -> Mon 02:00
+        self.assertTrue(st.is_outside_working_hours(dt.datetime(2026, 12, 19, 23, 0)))  # Sat 23:00
+
+    def test_next_work_start(self) -> None:
+        st = wg.AppSettings(working_hours_enabled=True)
+        nxt = st.next_work_start
+        self.assertEqual(nxt(dt.datetime(2026, 12, 21, 7, 0)), dt.datetime(2026, 12, 21, 9, 0))
+        self.assertEqual(nxt(dt.datetime(2026, 12, 18, 19, 0)), dt.datetime(2026, 12, 21, 9, 0))  # Fri -> Mon
+
+    # ---- persistence: bad clocks and bad data
+
+    def _snapshot(self, **changes):
+        e1 = self.make_engine(persist=True)
+        e1.autosave(force=True)
+        snap = json.loads(self.db.get_meta("engine_state"))
+        snap.update(changes)
+        self.db.set_meta("engine_state", json.dumps(snap))
+
+    def test_restart_after_clock_was_set_back_keeps_a_sane_timer(self) -> None:
+        self._snapshot()
+        self.clock.advance(-86400)
+        e2 = self.make_engine(persist=True)
+        e2.restore_saved_state()
+        self.assertLessEqual(e2.remaining_seconds(), 30 * 60)
+
+    def test_restart_ignores_snapshots_with_bad_values(self) -> None:
+        for bad in ({"phase_end_at": None}, {"phase_end_at": "soon"}, {"phase_duration": float("nan")},
+                    {"current_snooze_count": "x"}, {"last_away_info": [1]}, {"prompt_context": None},
+                    {"phase_end_at": 9e15}):
+            with self.subTest(bad=bad):
+                self._snapshot(**bad)
+                e2 = self.make_engine(persist=True)
+                e2.restore_saved_state()
+                e2.tick()
+                self.assertEqual(e2.state, wg.STATE_WORK)
+                self.assertLessEqual(e2.remaining_seconds(), 30 * 60)
+
+    def test_restart_accepts_saves_with_leftover_pause_values(self) -> None:
+        # Paused early in a 60 min timer, resumed, then switched to 5 min and paused again.
+        e = self.make_engine(self.with_settings(work_minutes=60), persist=True)
+        e.toggle_pause()
+        e.toggle_pause()
+        e.apply_settings(self.with_settings(work_minutes=5))
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                if paused:
+                    e.toggle_pause()
+                    e.apply_settings(self.with_settings(work_minutes=3))
+                e.autosave(force=True)
+                e2 = self.make_engine(e.settings, persist=True)
+                e2.restore_saved_state()
+                self.assertEqual(e2.paused, paused)
+                self.assertAlmostEqual(e2.remaining_seconds(), e.remaining_seconds(), delta=1)
+                self.assertEqual(e2.phase_duration, e.phase_duration)
+
+    def test_walk_that_ended_while_app_was_closed_is_asked_about_not_verified(self) -> None:
+        e1 = self.make_engine(persist=True)
+        e1.choose_walk_now()
+        e1.autosave(force=True)
+        self.clock.advance(20 * 60)  # app closed; nobody was watching the keyboard
+        e2 = self.make_engine(persist=True)
+        self.assertEqual(e2.restore_saved_state(), "show_away_prompt")
+        self.assertEqual(self.db.get_analytics_summary()["honest_walks"], 0)
+        self.assertEqual(e2.answer_away("walk"), "walk_logged")
+        self.assertEqual(self.db.get_analytics_summary()["self_reported_walks"], 1)
+
+    def test_autosave_keeps_working_after_clock_moves_back(self) -> None:
+        e = self.make_engine(persist=True)
+        self.engine = e
+        self.run_for(5)
+        self.clock.advance(-7200)
+        self.run_for(40)
+        saved_at = json.loads(self.db.get_meta("engine_state"))["saved_at"]
+        self.assertLess(abs(self.clock() - saved_at), 31)
+
+    # ---- database
+
+    def test_locked_database_is_not_mistaken_for_corruption(self) -> None:
+        self.db.log_event(wg.OUTCOME_SKIPPED)
+        path = self.db.db_path
+        with mock.patch.object(wg.WalkDatabase, "_init_db",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                wg.WalkDatabase(path)
+        self.assertEqual(list(path.parent.glob("*.corrupt-*")), [])
+        self.assertEqual(wg.WalkDatabase(path).count_events(), 1)
+
+    def test_events_in_the_same_second_list_newest_first(self) -> None:
+        when = dt.datetime(2026, 12, 21, 10, 0, 0)
+        ids = [self.db.log_event(wg.OUTCOME_SKIPPED, timestamp=when) for _ in range(5)]
+        self.assertEqual([e["id"] for e in self.db.get_recent_events()], ids[::-1])
+        self.assertEqual([e["id"] for e in self.db.get_recent_events(date_filter="2026-12-21")], ids[::-1])
+
+
+
+class TestWalkGuardApp(unittest.TestCase):
+    """Drives the real window (no tray, no sound, throwaway data folder)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmpdir.cleanup)
+        for p in (
+            mock.patch.dict(os.environ, {wg.DATA_DIR_ENV: cls.tmpdir.name}),
+            mock.patch.object(wg, "pystray", None),
+            mock.patch.object(wg, "play_chime", lambda *_a: None),
+            mock.patch.object(wg, "presenting_kind", lambda: "presentation"),  # popups never steal focus
+            mock.patch.object(wg, "apps_using_mic_or_camera", lambda: []),
+            mock.patch.object(wg, "start_show_request_listener", lambda _cb: None),
+            mock.patch.object(wg.messagebox, "askyesno", lambda *_a, **_k: True),
+        ):
+            p.start()
+            cls.addClassCleanup(p.stop)
+        try:
+            cls.app = wg.WalkGuardApp()
+        except wg.tk.TclError as exc:
+            raise unittest.SkipTest(f"no display: {exc}")
+        cls.app.root.withdraw()
+        cls.addClassCleanup(cls.app._quit_completely)
+        cls.errors = []
+        cls.app._notify_error_once = cls.errors.append
+
+    def setUp(self) -> None:
+        self.app._close_active_popup()
+        self.idle = 0.0
+        self.engine = self.app.engine
+        self.engine.idle_provider = lambda: self.idle
+        self.engine.lock_provider = lambda: False
+        self.engine.busy_provider = lambda: None
+        self.app._fill_settings_form(wg.AppSettings())
+        self.app._on_save_settings()
+        self.engine.start_work_timer()
+        with self.app.db._connect() as conn:
+            conn.execute("DELETE FROM events")
+
+    def tearDown(self) -> None:
+        self.app.root.update_idletasks()
+        self.assertEqual(self.errors, [])
+
+    def popup_buttons(self):
+        found = []
+
+        def walk(w):
+            for child in w.winfo_children():
+                if isinstance(child, wg.tk.Button):
+                    found.append(child)
+                walk(child)
+        walk(self.app._active_popup)
+        return found
+
+    def test_every_tab_renders_in_every_state(self) -> None:
+        for state in wg.ALL_STATES:
+            self.engine.state = state
+            for tab in self.app.pages:
+                with self.subTest(state=state, tab=tab):
+                    self.app._switch_tab(tab)
+                    self.app._render_timer_ring()
+        self.app._switch_tab("timer")
+
+    def test_preview_records_nothing_and_keeps_the_timer(self) -> None:
+        end = self.engine.phase_end_at
+        self.app._on_test_prompt()
+        self.popup_buttons()[1].invoke()  # "Later"
+        self.assertIsNone(self.app._active_popup)
+        self.assertEqual(self.engine.state, wg.STATE_WORK)
+        self.assertEqual(self.engine.phase_end_at, end)
+        self.assertEqual(self.app.db.count_events(), 0)
+
+    def test_every_answer_popup_can_be_reopened_and_answered(self) -> None:
+        cases = {
+            wg.STATE_PROMPT_INITIAL: 3, wg.STATE_PROMPT_AFTER_SNOOZE: 4,
+            wg.STATE_PROMPT_AWAY: 3, wg.STATE_CAUGHT: 2,
+        }
+        self.assertEqual(set(cases), set(wg.ANSWER_STATES))
+        for state, n_buttons in cases.items():
+            for i in range(n_buttons):
+                with self.subTest(state=state, button=i):
+                    self.engine.start_work_timer()
+                    self.engine.state = state
+                    self.app._close_active_popup()
+                    self.app._handle_engine_event("renag")  # window lost: must come back
+                    self.popup_buttons()[i].invoke()
+                    self.assertNotIn(self.engine.state, wg.ANSWER_STATES)
+
+    def test_settings_form_validates_and_tracks_unsaved_changes(self) -> None:
+        app = self.app
+        self.assertFalse(app._has_unsaved_settings())
+        app.setting_vars["work_minutes"].set("45")
+        self.assertTrue(app._has_unsaved_settings())
+        for key, bad in (("work_minutes", "0"), ("walk_minutes", "abc"), ("work_day_start", "25:00")):
+            with self.subTest(key=key):
+                app._fill_settings_form(wg.AppSettings())
+                app.setting_vars[key].set(bad)
+                app._on_save_settings()
+                self.assertEqual(app.settings, wg.AppSettings())
+        app._fill_settings_form(wg.AppSettings(work_minutes=45, ignore_call_apps=" Discord ,, obs64 "))
+        app._on_save_settings()
+        self.assertEqual(app.settings.work_minutes, 45)
+        self.assertEqual(app.db.load_settings().ignore_call_apps, "Discord, obs64")
+        self.assertFalse(app._has_unsaved_settings())
+
+    def test_identical_working_hours_are_rejected(self) -> None:
+        self.app._fill_settings_form(
+            wg.AppSettings(working_hours_enabled=True, work_day_start="09:00", work_day_end="9:00"))
+        self.app._on_save_settings()
+        self.assertFalse(self.app.settings.working_hours_enabled)
 
 
 if __name__ == "__main__":

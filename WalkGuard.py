@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -197,20 +198,27 @@ def is_workstation_locked() -> bool:
         return False
 
 
-def is_user_presenting() -> bool:
-    """True during presentation mode or an exclusive full-screen (D3D) app such as a game."""
+def presenting_kind() -> Optional[str]:
+    """'presentation' (presentation mode), 'fullscreen' (exclusive D3D app, e.g. a game) or None."""
     if not IS_WINDOWS:
-        return False
+        return None
     try:
         state = ctypes.c_int(0)
         if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
-            return False
+            return None
         # Deliberately not QUNS_BUSY (2): that's any full-screen window (e.g. a maximised IDE
         # in F11 mode), and hiding reminders there would defeat the app.
         QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE = 3, 4
-        return state.value in (QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE)
+        return {
+            QUNS_RUNNING_D3D_FULL_SCREEN: "fullscreen", QUNS_PRESENTATION_MODE: "presentation",
+        }.get(state.value)
     except Exception:
-        return False
+        return None
+
+
+def is_user_presenting() -> bool:
+    """True when a popup must not cover the screen or steal focus."""
+    return presenting_kind() is not None
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -372,9 +380,10 @@ def apps_using_mic_or_camera() -> List[str]:
 
 
 def detect_busy_activity(ignore_apps: Optional[List[str]] = None) -> Optional[str]:
-    """What's keeping you at the desk right now: 'call|<apps>', 'presentation|', or None."""
-    if is_user_presenting():
-        return "presentation|"
+    """What's keeping you at the desk right now: 'call|<apps>', 'presentation|', 'fullscreen|', or None."""
+    kind = presenting_kind()
+    if kind:
+        return kind + "|"
     ignore = [a.lower() for a in (ignore_apps or []) if a]
     apps = [a for a in apps_using_mic_or_camera() if not any(ig in a.lower() for ig in ignore)]
     if apps:
@@ -383,13 +392,13 @@ def detect_busy_activity(ignore_apps: Optional[List[str]] = None) -> Optional[st
 
 
 def describe_busy(label: Optional[str]) -> str:
-    """'call|Teams' -> 'call (Teams)'; 'presentation|' -> 'presentation'."""
+    """'call|Teams' -> 'call (Teams)'; 'fullscreen|' -> 'full-screen app'."""
     if not label:
         return ""
     kind, _, apps = label.partition("|")
     if kind == "call":
         return f"call ({apps})" if apps else "call"
-    return "presentation / full-screen app"
+    return "full-screen app" if kind == "fullscreen" else "presentation"
 
 
 try:
@@ -555,10 +564,15 @@ class AppSettings:
         return 10 if self.demo_mode else max(1, self.snooze_minutes) * 60
 
     def effective_grace_seconds(self) -> int:
-        return 4 if self.demo_mode else max(0, self.grace_seconds)
+        if self.demo_mode:
+            return 4
+        # Never longer than half the walk, or a short walk would "verify" while you type.
+        return min(max(0, self.grace_seconds), self.effective_walk_seconds() // 2)
 
     def effective_cheat_threshold_seconds(self) -> int:
-        return 4 if self.demo_mode else max(3, self.cheat_threshold_seconds)
+        if self.demo_mode:
+            return 4
+        return max(3, min(self.cheat_threshold_seconds, self.effective_walk_seconds() // 3))
 
     def clamped(self) -> "AppSettings":
         """Return a copy with every field valid: numbers in range, times as HH:MM."""
@@ -600,17 +614,34 @@ class AppSettings:
     def is_outside_working_hours(self, when: dt.datetime) -> bool:
         if not self.working_hours_enabled:
             return False
-        if self.weekdays_only and when.weekday() >= 5:
-            return True
         start = parse_hhmm(self.work_day_start)
         end = parse_hhmm(self.work_day_end)
-        if start is None or end is None or start == end:
-            return False
         now_min = when.hour * 60 + when.minute
-        if start < end:
-            return not (start <= now_min < end)
-        # Window crosses midnight, e.g. 22:00 -> 06:00.
-        return end <= now_min < start
+        shift_day = when.date()
+        if start is None or end is None or start == end:
+            outside = False  # round the clock
+        elif start < end:
+            outside = not (start <= now_min < end)
+        else:
+            # Window crosses midnight, e.g. 22:00 -> 06:00.
+            outside = end <= now_min < start
+            if now_min < end:
+                shift_day -= dt.timedelta(days=1)  # early hours belong to last night's shift
+        return outside or (self.weekdays_only and shift_day.weekday() >= 5)
+
+    def next_work_start(self, when: dt.datetime) -> Optional[dt.datetime]:
+        """When working hours next begin after `when` (None if hours are off)."""
+        start = parse_hhmm(self.work_day_start)
+        if not self.working_hours_enabled or start is None:
+            return None
+        if start == parse_hhmm(self.work_day_end):
+            start = 0
+        for offset in range(8):
+            day = when.date() + dt.timedelta(days=offset)
+            begin = dt.datetime.combine(day, dt.time(start // 60, start % 60))
+            if begin > when and not (self.weekdays_only and day.weekday() >= 5):
+                return begin
+        return None
 
     # Human-friendly labels that stay correct in demo mode and with custom durations.
     def work_label(self) -> str:
@@ -674,6 +705,11 @@ def fmt_minutes(seconds: float) -> str:
     return fmt_duration_short(int(round(s / 60.0)) * 60)
 
 
+def plural(n: int, one: str, many: Optional[str] = None) -> str:
+    """1 -> '1 walk', 3 -> '3 walks'."""
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
 def fmt_away(seconds: int) -> str:
     s = max(0, int(seconds))
     m, sec = divmod(s, 60)
@@ -707,6 +743,9 @@ class WalkDatabase:
                 row = conn.execute("PRAGMA quick_check").fetchone()
             if row is None or str(row[0]).lower() != "ok":
                 raise sqlite3.DatabaseError("quick_check failed")
+        except sqlite3.OperationalError:
+            # Locked, read-only or disk full: the data is fine, so never set it aside.
+            raise
         except sqlite3.DatabaseError:
             # Corrupted / non-SQLite file: keep it for the user, start fresh.
             stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -931,7 +970,7 @@ class WalkDatabase:
         today_str = ref_today.isoformat()
 
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM events ORDER BY created_at DESC").fetchall()
+            rows = conn.execute("SELECT * FROM events ORDER BY created_at DESC, id DESC").fetchall()
 
         totals: Dict[str, Any] = {
             "honest_walks": 0,
@@ -1075,12 +1114,12 @@ class WalkDatabase:
         with self._connect() as conn:
             if date_filter:
                 rows = conn.execute(
-                    "SELECT * FROM events WHERE date_str = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM events WHERE date_str = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                     (date_filter, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM events ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
         return [dict(r) for r in rows]
@@ -1116,7 +1155,7 @@ class WalkDatabase:
 
     def export_csv(self, target_path: Path) -> int:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM events ORDER BY created_at DESC").fetchall()
+            rows = conn.execute("SELECT * FROM events ORDER BY created_at DESC, id DESC").fetchall()
         headers = [
             "id",
             "created_at",
@@ -1159,6 +1198,8 @@ ALL_STATES = (
 TIMER_STATES = (STATE_WORK, STATE_SNOOZE)
 PROMPT_STATES = (STATE_PROMPT_INITIAL, STATE_PROMPT_AFTER_SNOOZE)
 DESK_STATES = TIMER_STATES + PROMPT_STATES
+# A popup is open and nothing continues until it's answered.
+ANSWER_STATES = PROMPT_STATES + (STATE_CAUGHT, STATE_PROMPT_AWAY)
 
 
 class WalkEngine:
@@ -1184,6 +1225,10 @@ class WalkEngine:
     AUTOSAVE_SECONDS = 30.0
     # A "call" this long is probably a stuck mic/camera entry: stop holding reminders for it.
     BUSY_MAX_HOLD_SECONDS = 4 * 3600.0
+    # Away longer than this = done for the day, not "a break" (and nothing worth asking about).
+    LONG_ABSENCE_SECONDS = 4 * 3600.0
+    # Walk minutes credited per walk are capped: after a walk you may stay away for hours.
+    WALK_CREDIT_CAP_SECONDS = 3600
     SNAPSHOT_VERSION = 1
     SNAPSHOT_FIELDS = (
         "state", "paused", "_pause_remaining", "phase_started_at", "phase_duration",
@@ -1248,8 +1293,9 @@ class WalkEngine:
         self._last_save_sig: Any = None
 
     def _reset_desk_flags(self) -> None:
-        self._away_break = False        # locked & idle >= a walk's length
+        self._away_break = False        # locked (or locked & idle) for >= a walk's length
         self._locked_now = False
+        self._lock_started_at: Optional[float] = None
         self._maybe_away = False        # unlocked & idle >= a walk's length
         self._away_started_at = 0.0
         self._reminder_held: Optional[str] = None   # None | "idle" | "busy"
@@ -1260,20 +1306,31 @@ class WalkEngine:
 
     def apply_settings(self, new_settings: AppSettings) -> None:
         new_settings = new_settings.clamped()
-        old_demo = self.settings.demo_mode
+        old = self.settings
+        old_demo = old.demo_mode
         self.db.save_settings(new_settings)
         self.settings = new_settings
+
+        if (old.hold_during_calls, old.ignore_call_apps) != (
+            new_settings.hold_during_calls, new_settings.ignore_call_apps
+        ):
+            # Re-detect from scratch, so a call that no longer counts isn't reported as "ended".
+            self._busy_label = None
+            self._reminder_held = None
 
         if old_demo != new_settings.demo_mode:
             if self.state in TIMER_STATES:
                 self.start_work_timer()
-            return
+                return
+            if self.state != STATE_PROMPT_AWAY:
+                return
 
         # Apply a changed work/snooze length to the timer that's already running,
         # keeping the time already elapsed (never touch a walk in progress).
-        if self.state == STATE_WORK:
+        st = self._state_before_away if self.state == STATE_PROMPT_AWAY else self.state
+        if st == STATE_WORK:
             self._resize_current_phase(float(new_settings.effective_work_seconds()))
-        elif self.state == STATE_SNOOZE:
+        elif st == STATE_SNOOZE:
             self._resize_current_phase(float(new_settings.effective_snooze_seconds()))
 
     def _resize_current_phase(self, new_duration: float) -> None:
@@ -1289,6 +1346,8 @@ class WalkEngine:
         else:
             self.phase_end_at = now + new_remaining
             self.phase_started_at = self.phase_end_at - new_duration
+        if new_remaining > 0:
+            self._reminder_held = None  # no longer due
 
     def _shift_phase(self, seconds: float) -> None:
         """Push the running timer back: this time didn't count (locked, asleep, off hours)."""
@@ -1337,6 +1396,7 @@ class WalkEngine:
         self.state = state
         self.paused = False
         self._reminder_held = None
+        self.phase_end_at = min(self.phase_end_at, now)  # the timer is done (stale if it was paused)
         self._prompt_shown_at = now
         self._last_nag_at = now
         busy = self.last_busy_info if held_for == "busy" else {}
@@ -1430,6 +1490,23 @@ class WalkEngine:
         )
         self.start_work_timer()
 
+    def _walk_credit(self, seconds: float) -> int:
+        cap = max(self.WALK_CREDIT_CAP_SECONDS, self.settings.effective_walk_seconds())
+        return int(max(0.0, min(float(seconds), cap)))
+
+    def _ask_if_away(self, away_seconds: float, before: str, *, unverified_walk: bool = False) -> str:
+        now = self.clock()
+        self.last_away_info = {
+            "away_seconds": int(max(0.0, away_seconds)),
+            "started_at": now - max(0.0, away_seconds),
+            "unverified_walk": unverified_walk,
+        }
+        self._state_before_away = before
+        self.state = STATE_PROMPT_AWAY
+        self._prompt_shown_at = now
+        self._last_nag_at = now
+        return "show_away_prompt"
+
     def answer_away(self, kind: str) -> Optional[str]:
         """Answer "were you away?". kind: 'walk' | 'break' | 'here'.
 
@@ -1443,8 +1520,12 @@ class WalkEngine:
                 OUTCOME_SELF_REPORTED_WALK,
                 from_snooze=self.current_snooze_count > 0,
                 snooze_count=self.current_snooze_count,
-                away_seconds=away,
-                notes=f"Self-reported: walked while away ({fmt_away(away)}, screen unlocked)",
+                away_seconds=self._walk_credit(away),
+                notes=(
+                    f"Self-reported: walked while WalkGuard was closed ({fmt_away(away)})"
+                    if self.last_away_info.get("unverified_walk")
+                    else f"Self-reported: walked while away ({fmt_away(away)}, screen unlocked)"
+                ),
             )
             self.start_work_timer()
             return "walk_logged"
@@ -1478,7 +1559,7 @@ class WalkEngine:
     def _complete_return(self, now: float) -> Dict[str, Any]:
         total_away = max(int(self.phase_duration), int(now - self.phase_started_at))
         if self.last_walk_event_id is not None:
-            self.db.update_event_away_seconds(self.last_walk_event_id, total_away)
+            self.db.update_event_away_seconds(self.last_walk_event_id, self._walk_credit(total_away))
         info = {
             "away_seconds": total_away,
             "event_id": self.last_walk_event_id,
@@ -1491,7 +1572,7 @@ class WalkEngine:
     def _log_away_break(self, seconds: float, why: str) -> None:
         if not self.settings.log_away_breaks:
             return
-        if seconds < min(60, self.settings.effective_walk_seconds()):
+        if seconds < min(60, self.settings.effective_walk_seconds()) or seconds > self.LONG_ABSENCE_SECONDS:
             return
         self.db.log_event(
             OUTCOME_AWAY_BREAK,
@@ -1568,6 +1649,10 @@ class WalkEngine:
             self._last_nag_at -= shift
             self._busy_started_at -= shift
             self._busy_last_seen -= shift
+            if self._lock_started_at is not None:
+                self._lock_started_at -= shift
+            if "started_at" in self.last_away_info:
+                self.last_away_info["started_at"] -= shift
             self.last_tick_at = now
 
         dt_sec = max(0.0, now - self.last_tick_at)
@@ -1587,28 +1672,24 @@ class WalkEngine:
             return self._tick_walk(now, dt_sec)
 
         if st == STATE_AWAITING_RETURN:
-            if self.idle_provider() < 2.0:
+            # Input on the lock screen (a bumped desk, a cat) isn't being back yet.
+            if self.idle_provider() < 2.0 and not self.lock_provider():
                 self._complete_return(now)
                 return "user_returned_reset_work"
-            return None
-
-        if st == STATE_CAUGHT:
             return None
 
         walk_s = s.effective_walk_seconds()
 
         # --- Asleep / hibernated (the tick loop couldn't run). ---
         if dt_sec >= self.SLEEP_GAP_SECONDS:
+            self._busy_label = None  # a call can't have run through it; re-detect
             if dt_sec >= walk_s:
-                self._log_away_break(dt_sec, "Laptop asleep")
+                self._log_away_break(now - self._break_started_at(now - dt_sec), "Laptop asleep")
                 self.start_work_timer()
                 return "natural_break_reset"
             if st in TIMER_STATES:
                 self._shift_phase(dt_sec)  # a short nap isn't desk time either
             return None
-
-        if st == STATE_PROMPT_AWAY:
-            return None  # waiting for the user's answer
 
         # --- Outside working hours: timer off; fresh start when hours begin. ---
         if s.is_outside_working_hours(dt.datetime.fromtimestamp(now)):
@@ -1627,13 +1708,18 @@ class WalkEngine:
         # --- Locked screen: the timer stops; long enough = a break. ---
         if self.lock_provider():
             self._locked_now = True
+            if self._lock_started_at is None:
+                self._lock_started_at = now
             if st in TIMER_STATES:
                 self._shift_phase(dt_sec)
-            if not self._away_break and idle >= walk_s:
+            # Time since locking counts too: a bumped mouse resets idle, not the break.
+            away_since = min(self._lock_started_at, now - idle)
+            if not self._away_break and now - away_since >= walk_s:
                 self._away_break = True
-                self._away_started_at = now - idle
+                self._away_started_at = self._break_started_at(away_since)
             return None
         self._locked_now = False
+        self._lock_started_at = None
         if self._away_break:
             if idle < 2.0:
                 self._log_away_break(now - self._away_started_at, "Screen locked")
@@ -1645,7 +1731,9 @@ class WalkEngine:
         self.seated_seconds += dt_sec
 
         # --- Idle with the screen unlocked: could be away, could be reading. Ask on return. ---
-        if busy:
+        if st not in DESK_STATES:
+            pass  # a "caught" or "were you away?" popup is already open
+        elif busy:
             self._maybe_away = False  # sitting silently in a call isn't "away"
         else:
             if not self._maybe_away and idle >= walk_s:
@@ -1655,10 +1743,11 @@ class WalkEngine:
                 if idle >= 2.0:
                     return None  # still away: hold everything
                 self._maybe_away = False
-                self.last_away_info = {"away_seconds": int(max(0.0, now - self._away_started_at))}
-                self._state_before_away = st
-                self.state = STATE_PROMPT_AWAY
-                return "show_away_prompt"
+                away = now - self._away_started_at
+                if away > self.LONG_ABSENCE_SECONDS:
+                    self.start_work_timer()  # e.g. left on overnight: obviously away
+                    return "natural_break_reset"
+                return self._ask_if_away(away, st)
 
         # --- Reminder due. ---
         if st in TIMER_STATES and now >= self.phase_end_at:
@@ -1670,6 +1759,8 @@ class WalkEngine:
                     self._reminder_held = "idle"  # nobody at the desk: show it when they're back
                 return None
             held = self._reminder_held
+            if held == "busy" and self._busy_label is not None:
+                held = None  # gave up on a stuck "call": it hasn't ended
             if st == STATE_WORK:
                 self._enter_prompt(STATE_PROMPT_INITIAL, held)
                 return "show_initial_prompt"
@@ -1677,7 +1768,7 @@ class WalkEngine:
             return "show_snooze_prompt"
 
         # --- Unanswered reminder while the user is clearly at the desk: nudge again. ---
-        if st in PROMPT_STATES:
+        if st in ANSWER_STATES:
             renag = s.effective_renag_seconds()
             if (
                 renag
@@ -1688,6 +1779,12 @@ class WalkEngine:
                 self._last_nag_at = now
                 return "renag"
         return None
+
+    def _break_started_at(self, since: float) -> float:
+        """Start of the break beginning at `since`, joined with an unanswered "were you away?"."""
+        if self.state == STATE_PROMPT_AWAY:
+            return min(since, float(self.last_away_info.get("started_at", since)))
+        return since
 
     def _update_busy(self, now: float) -> bool:
         label: Optional[str] = None
@@ -1721,21 +1818,27 @@ class WalkEngine:
         cheat_threshold = self.settings.effective_cheat_threshold_seconds()
 
         if now >= self.phase_end_at:
+            # Normally logged within a second. After sleeping through the end, date the walk
+            # to when it finished (maybe yesterday), not to when the lid was opened.
+            overrun = now - self.phase_end_at
+            finished = dt.datetime.now() - dt.timedelta(seconds=overrun) if overrun >= 60 else None
             self.last_walk_event_id = self.db.log_event(
                 OUTCOME_HONEST_WALK,
                 from_snooze=self.current_snooze_count > 0,
                 snooze_count=self.current_snooze_count,
-                away_seconds=int(elapsed),
+                away_seconds=self._walk_credit(elapsed),
                 active_seconds=int(self.active_seconds_during_walk),
-                elapsed_seconds=int(elapsed),
+                elapsed_seconds=int(min(elapsed, self.phase_duration)) if finished else int(elapsed),
                 notes="Honest walk verified (laptop stayed idle)",
+                timestamp=finished,
             )
             self.state = STATE_AWAITING_RETURN
             return "walk_verified_waiting_return"
 
         if elapsed > grace and dt_sec <= 5.0:
             idle_sec = self.idle_provider()
-            if idle_sec < 2.0:
+            # Typing a password or bumping the mouse at the lock screen isn't using the laptop.
+            if idle_sec < 2.0 and not self.lock_provider():
                 self.active_seconds_during_walk += min(dt_sec, 1.5)
                 if self.active_seconds_during_walk >= cheat_threshold:
                     self.db.log_event(
@@ -1757,6 +1860,8 @@ class WalkEngine:
                         "from_snooze": self.current_snooze_count > 0,
                     }
                     self.state = STATE_CAUGHT
+                    self._prompt_shown_at = now
+                    self._last_nag_at = now
                     return "caught_using_laptop"
         return None
 
@@ -1771,7 +1876,7 @@ class WalkEngine:
         # (the timer is shifted), and the periodic save already keeps them fresh enough.
         sig = (self.state, self.paused, self.current_snooze_count, self.last_walk_event_id,
                self._state_before_away)
-        if not force and sig == self._last_save_sig and now - self._last_save_at < self.AUTOSAVE_SECONDS:
+        if not force and sig == self._last_save_sig and abs(now - self._last_save_at) < self.AUTOSAVE_SECONDS:
             return
         snap = {f: getattr(self, f) for f in self.SNAPSHOT_FIELDS}
         snap["v"] = self.SNAPSHOT_VERSION
@@ -1783,22 +1888,49 @@ class WalkEngine:
         except Exception:
             pass
 
+    @classmethod
+    def _valid_snapshot(cls, snap: Any) -> bool:
+        """Every field present-and-sane, so a damaged save can't break the tick loop."""
+        if not isinstance(snap, dict) or snap.get("v") != cls.SNAPSHOT_VERSION:
+            return False
+        if snap.get("state") not in ALL_STATES:
+            return False
+
+        def _num(key: str) -> bool:
+            v = snap.get(key)
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+        numbers = (
+            "saved_at", "_pause_remaining", "phase_started_at", "phase_duration", "phase_end_at",
+            "current_snooze_count", "active_seconds_during_walk", "seated_seconds",
+        )
+        if not all(_num(k) for k in numbers):
+            return False
+        if not (isinstance(snap.get("last_away_info"), dict) and isinstance(snap.get("prompt_context"), dict)):
+            return False
+        if snap.get("last_walk_event_id") is not None and not _num("last_walk_event_id"):
+            return False
+        # No phase can have more time left than its own length. (Only the value in use is
+        # checked: the other one is left over from before the pause / resume.)
+        left = snap["_pause_remaining"] if snap.get("paused") else snap["phase_end_at"] - snap["saved_at"]
+        return snap["phase_duration"] > 0 and left <= snap["phase_duration"] + 5.0
+
     def restore_saved_state(self) -> Optional[str]:
         """Resume where the last run left off. Returns an event for the UI, if any."""
         try:
             snap = json.loads(self.db.get_meta("engine_state") or "null")
         except (ValueError, sqlite3.Error):
             return None
-        if not isinstance(snap, dict) or snap.get("v") != self.SNAPSHOT_VERSION:
+        if not self._valid_snapshot(snap):
             return None
-        st = snap.get("state")
-        if st not in ALL_STATES:
-            return None
+        st = snap["state"]
         now = self.clock()
-        try:
-            gap = max(0.0, now - float(snap["saved_at"]))
-        except (KeyError, TypeError, ValueError):
-            return None
+        gap = now - float(snap["saved_at"])
+        if gap < 0:
+            # The clock was set back while we were closed: keep the remaining times.
+            snap["phase_started_at"] += gap
+            snap["phase_end_at"] += gap
+            gap = 0.0
 
         def _load() -> None:
             for f in self.SNAPSHOT_FIELDS:
@@ -1810,11 +1942,17 @@ class WalkEngine:
             self._prompt_shown_at = now
             self._last_nag_at = now
 
-        # A walk in progress keeps going (the time the app was closed counts as away);
-        # a finished walk still waits for you to come back.
         if st == STATE_WALK_MONITORING:
-            _load()
-            return "walk_resumed"
+            finished_while_closed = now >= snap["phase_end_at"] and gap >= self.SLEEP_GAP_SECONDS
+            if not finished_while_closed:
+                _load()  # still walking; the time the app was closed counts as away
+                return "walk_resumed"
+            away = now - float(snap["phase_started_at"])
+            self.start_work_timer()
+            if away > self.LONG_ABSENCE_SECONDS:
+                return "natural_break_reset"
+            # Nobody was watching the keyboard, so don't call it verified: ask.
+            return self._ask_if_away(away, STATE_WORK, unverified_walk=True)
         if st == STATE_AWAITING_RETURN:
             _load()
             return "awaiting_return_resumed"
@@ -1956,13 +2094,16 @@ def make_flat_button(
         text=text,
         relief="flat",
         bd=0,
-        highlightthickness=0,
+        highlightthickness=2,  # invisible until focused with Tab
+        highlightbackground=parent.cget("bg"),
+        highlightcolor=PALETTE["text"],
         cursor="hand2",
         font=font,
         padx=padx,
-        pady=pady,
+        pady=max(0, pady - 2),
         command=cmd,
     )
+    b.bind("<Return>", lambda _e: b.invoke())
     _style_button(b, bg, fg)
     _bind_hover(b)
     return b
@@ -1980,6 +2121,18 @@ def friendly_date(date_str: str) -> str:
     if d == today - dt.timedelta(days=1):
         return f"{label} (yesterday)"
     return label
+
+
+def clock_time(when: dt.datetime) -> str:
+    return when.strftime("%H:%M")
+
+
+def friendly_when(when: dt.datetime) -> str:
+    """'09:00', '09:00 tomorrow' or '09:00 on Monday'."""
+    days = (when.date() - dt.date.today()).days
+    if days <= 0:
+        return clock_time(when)
+    return f"{clock_time(when)} tomorrow" if days == 1 else f"{clock_time(when)} on {when.strftime('%A')}"
 
 
 def _log_path() -> Path:
@@ -2029,7 +2182,8 @@ class WalkPopup(tk.Toplevel if tk else object):
             self.attributes("-topmost", True)
 
         wrap = int(420 * scale)
-        outer = tk.Frame(self, bg=PALETTE["surface"], highlightbackground=badge_color, highlightthickness=1)
+        outer = tk.Frame(self, bg=PALETTE["surface"], highlightbackground=badge_color,
+                         highlightcolor=badge_color, highlightthickness=1)
         outer.pack(fill="both", expand=True, padx=int(16 * scale), pady=int(16 * scale))
 
         tk.Label(
@@ -2282,9 +2436,9 @@ class WalkGuardApp:
                 ),
                 pystray.MenuItem("Mini Timer Pill", _action(self._open_mini_mode)),
                 pystray.MenuItem(
-                    "Test Reminder",
+                    "Preview Reminder",
                     _action(self._on_test_prompt),
-                    enabled=lambda _item: self.engine.state not in (STATE_WALK_MONITORING, STATE_AWAITING_RETURN),
+                    enabled=lambda _item: self.engine.state in TIMER_STATES,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit WalkGuard", _action(self._quit_completely)),
@@ -2303,7 +2457,8 @@ class WalkGuardApp:
         if self._tray_icon is None:
             return
         try:
-            self._tray_icon.notify(message, title)
+            # Windows rejects anything longer than its fixed-size buffers.
+            self._tray_icon.notify(message[:250], title[:60])
         except Exception:
             pass
 
@@ -2380,7 +2535,8 @@ class WalkGuardApp:
         if self.engine.is_walk_in_progress():
             if not messagebox.askyesno(
                 "Quit WalkGuard?",
-                "A walk is being monitored right now. If you quit, it won't be recorded.\n\nQuit anyway?",
+                "A walk is being monitored right now. If you quit, it can't be verified — WalkGuard will "
+                "pick it up (or ask you about it) next time it starts.\n\nQuit anyway?",
                 icon="warning",
             ):
                 return
@@ -2459,6 +2615,7 @@ class WalkGuardApp:
             parent,
             bg=PALETTE["surface"],
             highlightbackground=PALETTE["border"],
+            highlightcolor=PALETTE["border"],  # frames use this when a child has focus
             highlightthickness=1,
         )
 
@@ -2627,6 +2784,7 @@ class WalkGuardApp:
         center_inner = tk.Frame(center, bg=PALETTE["surface"])
         center_inner.place(relx=0.5, rely=0.5, anchor="center")
         center.configure(height=self._ring_size + self.px(130))
+        center.bind("<Configure>", self._on_timer_area_resize)
 
         rs = self._ring_size
         self.ring_canvas = tk.Canvas(
@@ -2662,7 +2820,7 @@ class WalkGuardApp:
         self.walk_now_btn.pack(side="left", padx=5)
 
         self.test_prompt_btn = make_flat_button(
-            btn_row, "Test Reminder", PALETTE["accent"], DARK_TEXT, self._on_test_prompt
+            btn_row, "Preview Reminder", PALETTE["surface_alt"], PALETTE["text"], self._on_test_prompt
         )
         self.test_prompt_btn.pack(side="left", padx=5)
         self._btn_state_key: Tuple[Any, ...] = ()
@@ -2718,13 +2876,11 @@ class WalkGuardApp:
             fg=PALETTE["muted"],
             font=("Segoe UI", 9),
         )
-        self.idle_live_lbl.pack(anchor="w", padx=16, pady=(0, 8))
+        self.idle_live_lbl.pack(anchor="w", padx=16, pady=(0, 12))
 
         self.cheat_bar_canvas = tk.Canvas(
             mon_card, height=self.px(10), bg=PALETTE["surface_alt"], highlightthickness=0
         )
-        self.cheat_bar_canvas.pack(fill="x", padx=16, pady=(0, 14))
-
         today_card = self._card(side_col)
         today_card.pack(fill="both", expand=True)
 
@@ -2746,6 +2902,15 @@ class WalkGuardApp:
             val_lbl = tk.Label(row, text="0", bg=PALETTE["surface"], fg=color, font=("Segoe UI", 11, "bold"))
             val_lbl.pack(side="right")
             self.today_stat_labels[key] = val_lbl
+
+    def _on_timer_area_resize(self, event: Any) -> None:
+        """Grow / shrink the ring with the window."""
+        room = min(event.width - self.px(24), event.height - self.px(130))
+        size = max(self.px(180), min(self.px(440), room))
+        if abs(size - self._ring_size) >= 6:
+            self._ring_size = size
+            self.ring_canvas.configure(width=size, height=size)
+            self._render_timer_ring()
 
     # -------------------------------------------------------------------------
     # Page 2: Daily Heatmap
@@ -2779,7 +2944,9 @@ class WalkGuardApp:
         self.heatmap_canvas.bind("<Configure>", self._on_heatmap_resize)
         self.heatmap_canvas.bind("<Leave>", lambda _e: self.heatmap_tooltip_lbl.configure(
             text=self.HEATMAP_HINT, fg=PALETTE["muted"]))
-        self._heatmap_width = 0
+        self._heatmap_size = (0, 0)
+        parent.bind("<Configure>", lambda _e: self._on_heatmap_resize(
+            types.SimpleNamespace(width=self.heatmap_canvas.winfo_width())))
 
         self.heatmap_tooltip_lbl = tk.Label(
             card,
@@ -2818,9 +2985,10 @@ class WalkGuardApp:
         )
 
     def _on_heatmap_resize(self, event: Any) -> None:
-        if abs(event.width - self._heatmap_width) < 4:
+        size = (event.width, self.pages["heatmap"].winfo_height())
+        if abs(size[0] - self._heatmap_size[0]) < 4 and abs(size[1] - self._heatmap_size[1]) < 4:
             return
-        self._heatmap_width = event.width
+        self._heatmap_size = size
         if self._heatmap_after_id is not None:
             self.root.after_cancel(self._heatmap_after_id)
         self._heatmap_after_id = self.root.after(80, self._render_heatmap_if_visible)
@@ -2848,7 +3016,10 @@ class WalkGuardApp:
 
         left_pad, top_pad = self.px(44), self.px(26)
         avail_w = max(self.px(300), (c.winfo_width() or self.px(700)) - left_pad - self.px(8))
-        pitch = max(self.px(10), min(self.px(26), avail_w // n_cols))
+        # Fill the width, but always leave room for a few rows of the day list below.
+        page_h = self.pages["heatmap"].winfo_height()
+        max_by_height = (page_h - self.px(355)) // 7 if page_h > 1 else self.px(26)
+        pitch = max(self.px(14), min(self.px(38), avail_w // n_cols, max_by_height))
         cell_size = max(6, int(pitch * 0.82))
         legend_y = top_pad + 7 * pitch + self.px(14)
         wanted_h = legend_y + self.px(18)
@@ -2985,7 +3156,8 @@ class WalkGuardApp:
             ("snoozes", "SNOOZES", PALETTE["amber"]),
         ]):
             card = self._card(kpi_row)
-            card.pack(side="left", fill="both", expand=True, padx=(0 if idx == 0 else 8, 0))
+            kpi_row.columnconfigure(idx, weight=1, uniform="kpi")
+            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
             tk.Label(card, text=title, bg=PALETTE["surface"], fg=PALETTE["muted"], font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
             val = tk.Label(card, text="0", bg=PALETTE["surface"], fg=color, font=("Segoe UI", 22, "bold"))
             val.pack(anchor="w", padx=14)
@@ -2993,6 +3165,10 @@ class WalkGuardApp:
             sub.pack(anchor="w", fill="x", padx=14, pady=(2, 12))
             sub.bind("<Configure>", lambda e, lbl=sub: lbl.configure(wraplength=max(60, e.width)))
             self.kpi_values[key] = (val, sub)
+
+        # Packed from the bottom first, so a short window shrinks the chart, not this text.
+        insight_card = self._card(parent)
+        insight_card.pack(side="bottom", fill="x")
 
         chart_card = self._card(parent)
         chart_card.pack(fill="both", expand=True, pady=(0, 12))
@@ -3007,12 +3183,9 @@ class WalkGuardApp:
             font=("Segoe UI", 10, "bold"),
         ).pack(side="left")
 
-        self.bar_canvas = tk.Canvas(chart_card, height=self.px(220), bg=PALETTE["surface"], highlightthickness=0)
+        self.bar_canvas = tk.Canvas(chart_card, height=self.px(150), bg=PALETTE["surface"], highlightthickness=0)
         self.bar_canvas.pack(fill="both", expand=True, padx=18, pady=(4, 10))
         self.bar_canvas.bind("<Configure>", self._on_chart_resize)
-
-        insight_card = self._card(parent)
-        insight_card.pack(fill="x")
 
         self.insight_lbl = tk.Label(
             insight_card, text="", bg=PALETTE["surface"], fg=PALETTE["text"], font=("Segoe UI", 9),
@@ -3030,27 +3203,30 @@ class WalkGuardApp:
         if s["commitments"] > 0:
             self.kpi_values["honesty_rate"][0].configure(text=f"{s['honesty_rate']:.0f}%")
             self.kpi_values["honesty_rate"][1].configure(
-                text=f"Kept {s['honest_walks']} of {s['commitments']} promises  •  Streak {s['current_streak']}d (best {s['best_streak']}d)"
+                text=f"Kept {s['honest_walks']} of {plural(s['commitments'], 'promise')}"
             )
         else:
             self.kpi_values["honesty_rate"][0].configure(text="—")
             self.kpi_values["honesty_rate"][1].configure(text="No promised walks yet")
         self.kpi_values["broken"][0].configure(text=str(s["broken_promises"]))
         self.kpi_values["broken"][1].configure(
-            text=f"Avg time before caving: {s['avg_cave_minutes']:.1f} min" if s["broken_promises"] > 0 else "No broken promises yet!"
+            text=(
+                "No broken promises yet!" if s["broken_promises"] == 0 else
+                f"Avg time before caving: {s['avg_cave_minutes']:.1f} min" if s["avg_cave_minutes"] > 0 else
+                "Self-corrected after the walk"
+            )
         )
         self.kpi_values["snoozes"][0].configure(text=str(s["snoozes"]))
         self.kpi_values["snoozes"][1].configure(
             text=f"Walked after: {s['snooze_then_walked']}  •  Said No: {s['snooze_declined']}"
         )
         if s["snoozes"] == 0 and s["skipped"] == 0:
-            insight = "Snooze follow-through: you haven't snoozed or skipped a walk yet. Nice."
+            insight = "You haven't snoozed or skipped a walk yet. Nice."
         else:
             insight = (
-                f"Snooze follow-through: you asked for more time {s['snoozes']} time(s) — "
-                f"then walked {s['snooze_then_walked']} time(s), "
-                f"said 'No' when re-prompted {s['snooze_declined']} time(s), "
-                f"and broke your walk promise after snoozing {s['snooze_then_broken']} time(s). "
+                f"You asked for more time {plural(s['snoozes'], 'time')}: "
+                f"walked after {s['snooze_then_walked']}, said No to {s['snooze_declined']}, "
+                f"and broke {plural(s['snooze_then_broken'], 'promise')}. "
                 f"Skipped outright: {s['skipped']}."
             )
         extra: List[str] = []
@@ -3058,7 +3234,7 @@ class WalkGuardApp:
         today = dt.date.today()
         week = self.db.get_period_summary(today - dt.timedelta(days=6), today, goal)
         if goal > 0:
-            extra.append(f"Daily goal ({goal} walks) met on {week['goal_days']} of the last 7 days.")
+            extra.append(f"Daily goal ({plural(goal, 'walk')}) met on {week['goal_days']} of the last 7 days.")
         if s["away_breaks"]:
             extra.append(f"Breaks away from the desk (not counted as walks): {s['away_breaks']}.")
         monday = today - dt.timedelta(days=today.weekday())
@@ -3085,7 +3261,7 @@ class WalkGuardApp:
         if not rows:
             return
         w = max(self.px(400), c.winfo_width())
-        h = max(self.px(180), c.winfo_height())
+        h = max(self.px(140), c.winfo_height())
 
         pad_l, pad_r, pad_t, pad_b = self.px(36), self.px(20), self.px(22), self.px(46)
         plot_w = w - pad_l - pad_r
@@ -3133,7 +3309,7 @@ class WalkGuardApp:
             lx = c.bbox(t)[2] + self.px(22)
 
     # -------------------------------------------------------------------------
-    # Page 4: History & Settings
+    # Pages 4 & 5: History, Settings
     # -------------------------------------------------------------------------
 
     SETTING_FIELDS = [
@@ -3182,16 +3358,31 @@ class WalkGuardApp:
         cell = tk.Frame(parent, bg=PALETTE["surface"])
         cell.grid(row=row, column=col, sticky="w", padx=(0, 18), pady=(0, 8))
         tk.Label(cell, text=label, bg=PALETTE["surface"], fg=PALETTE["muted"], font=("Segoe UI", 8)).pack(anchor="w")
-        sb = tk.Spinbox(
-            cell, from_=lo, to=hi, textvariable=var, width=7,
-            bg=PALETTE["surface_alt"], fg=PALETTE["text"], buttonbackground=PALETTE["border"],
-            insertbackground=PALETTE["text"], selectbackground=PALETTE["accent"], selectforeground=DARK_TEXT,
-            relief="flat", highlightthickness=1, highlightbackground=PALETTE["surface_alt"],
-            highlightcolor=PALETTE["accent"], font=("Segoe UI", 10),
-        )
-        sb.pack(anchor="w", pady=(3, 0))
-        sb.bind("<Return>", lambda _e: self._on_save_settings())
-        var.trace_add("write", lambda *_a, k=key: self._mark_setting_ok(k))
+        box = tk.Frame(cell, bg=PALETTE["surface"])
+        box.pack(anchor="w", pady=(3, 0))
+
+        def _step(delta: int) -> None:
+            try:
+                v = int(var.get().strip())
+            except ValueError:
+                v = int(getattr(self.settings, key))
+            var.set(str(max(lo, min(hi, v + delta))))
+
+        def _stepper(text: str, delta: int) -> tk.Button:
+            b = make_flat_button(
+                box, text, PALETTE["surface_alt"], PALETTE["muted"], lambda: _step(delta), padx=8, pady=3
+            )
+            b.configure(takefocus=0, repeatdelay=400, repeatinterval=80)
+            return b
+
+        sb = self._entry(box, var, 5)
+        sb.configure(justify="center")
+        _stepper("−", -1).pack(side="left")
+        sb.pack(side="left", fill="y", padx=1)
+        _stepper("+", 1).pack(side="left")
+        sb.bind("<Up>", lambda _e: _step(1))
+        sb.bind("<Down>", lambda _e: _step(-1))
+        var.trace_add("write", lambda *_a, k=key: self._on_setting_edited(k))
         self.setting_vars[key] = var
         self.setting_spinboxes[key] = sb
 
@@ -3208,10 +3399,12 @@ class WalkGuardApp:
     def _check(self, parent: tk.Misc, text: str, key: str) -> tk.Checkbutton:
         var = tk.BooleanVar(value=bool(getattr(self.settings, key)))
         self.bool_vars[key] = var
+        var.trace_add("write", lambda *_a: self._on_setting_edited())
         return tk.Checkbutton(
             parent, text=text, variable=var, bg=PALETTE["surface"], fg=PALETTE["text"],
             selectcolor=PALETTE["surface_alt"], activebackground=PALETTE["surface"],
-            activeforeground=PALETTE["text"], highlightthickness=0, cursor="hand2", font=("Segoe UI", 9),
+            activeforeground=PALETTE["text"], highlightthickness=1, highlightbackground=PALETTE["surface"],
+            highlightcolor=PALETTE["accent"], cursor="hand2", font=("Segoe UI", 9),
         )
 
     def _hint(self, parent: tk.Misc, text: str) -> tk.Label:
@@ -3221,6 +3414,54 @@ class WalkGuardApp:
         )
         lbl.bind("<Configure>", lambda e: lbl.configure(wraplength=max(200, e.width - 4)))
         return lbl
+
+    def _make_scroll_area(self, parent: tk.Frame) -> tk.Frame:
+        """A vertically scrollable area; the scrollbar only appears when it's needed."""
+        wrap = tk.Frame(parent, bg=PALETTE["bg"])
+        wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=PALETTE["bg"], highlightthickness=0, yscrollincrement=self.px(20))
+        bar = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview, style="Dark.Vertical.TScrollbar")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=PALETTE["bg"])
+        win = canvas.create_window(0, 0, window=inner, anchor="nw")
+
+        def _overflows() -> bool:
+            return inner.winfo_reqheight() > canvas.winfo_height()
+
+        def _sync(_e: Any = None) -> None:
+            canvas.itemconfigure(win, width=canvas.winfo_width())
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), inner.winfo_reqheight()))
+            if _overflows() and not bar.winfo_manager():
+                bar.pack(side="right", fill="y", padx=(6, 0), before=canvas)
+            elif not _overflows() and bar.winfo_manager():
+                bar.pack_forget()
+                canvas.yview_moveto(0)
+
+        def _on_wheel(e: Any) -> None:
+            if canvas.winfo_ismapped() and _overflows() and str(e.widget).startswith(str(wrap)):
+                canvas.yview_scroll(int(-e.delta / 40), "units")
+
+        def _on_focus(e: Any) -> None:
+            # Tabbing to a field below the fold scrolls it into view.
+            if not str(e.widget).startswith(str(inner)) or not _overflows():
+                return
+            top = e.widget.winfo_rooty() - inner.winfo_rooty()
+            bottom = top + e.widget.winfo_height()
+            view_top = canvas.canvasy(0)
+            view_h = canvas.winfo_height()
+            pad = self.px(24)
+            if top - pad < view_top:
+                canvas.yview_moveto(max(0, top - pad) / inner.winfo_reqheight())
+            elif bottom + pad > view_top + view_h:
+                canvas.yview_moveto((bottom + pad - view_h) / inner.winfo_reqheight())
+
+        inner.bind("<Configure>", _sync)
+        canvas.bind("<Configure>", _sync)
+        self.root.bind_all("<MouseWheel>", _on_wheel, add="+")
+        self.root.bind_all("<FocusIn>", _on_focus, add="+")
+        self.settings_canvas = canvas
+        return inner
 
     def _build_settings_page(self, parent: tk.Frame) -> None:
         self.setting_vars: Dict[str, tk.StringVar] = {}
@@ -3236,18 +3477,13 @@ class WalkGuardApp:
             top, "Restore Defaults", PALETTE["surface_alt"], PALETTE["text"], self._on_restore_defaults, padx=14, pady=6
         ).pack(side="left", padx=(0, 8))
         self.settings_status_lbl = tk.Label(
-            top, text="", bg=PALETTE["bg"], fg=PALETTE["green"], font=("Segoe UI", 9, "bold")
+            top, text="", bg=PALETTE["bg"], fg=PALETTE["green"], font=("Segoe UI", 9, "bold"),
+            justify="left", anchor="w",
         )
-        self.settings_status_lbl.pack(side="left", padx=(8, 0))
-        make_flat_button(
-            top, "Open Data Folder", PALETTE["surface_alt"], PALETTE["text"], self._on_open_data_folder, padx=14, pady=6
-        ).pack(side="right")
-        self.startup_btn = make_flat_button(
-            top, "", PALETTE["surface_alt"], PALETTE["text"], self._on_toggle_startup, padx=14, pady=6
-        )
-        self._refresh_startup_btn()
-        if IS_WINDOWS and winreg is not None:
-            self.startup_btn.pack(side="right", padx=(0, 8))
+        self.settings_status_lbl.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.settings_status_lbl.bind("<Configure>", lambda e: self.settings_status_lbl.configure(
+            wraplength=max(200, e.width - 4)))
+        parent = self._make_scroll_area(parent)
 
         # --- Timers
         t_card = self._card(parent)
@@ -3255,6 +3491,8 @@ class WalkGuardApp:
         self._section_label(t_card, "TIMERS & GOAL").pack(anchor="w", padx=18, pady=(12, 8))
         grid = tk.Frame(t_card, bg=PALETTE["surface"])
         grid.pack(fill="x", padx=18)
+        for col in range(4):
+            grid.columnconfigure(col, uniform="fields")
         for idx, (key, label) in enumerate(self.SETTING_FIELDS):
             self._spin_field(grid, key, label, idx // 4, idx % 4)
         self._hint(
@@ -3275,7 +3513,7 @@ class WalkGuardApp:
             ("log_away_breaks", "Record breaks away from the desk in History"),
             ("sound_enabled", "Sound alerts"),
             ("always_on_top_popups", "Always-on-top popups"),
-            ("minimize_to_tray", "Minimize / close to system tray"),
+            ("minimize_to_tray", "Keep running in the tray when minimized or closed"),
             ("demo_mode", "Demo mode (12s work / 18s walk)"),
         ]):
             self._check(checks, text, key).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 24), pady=2)
@@ -3284,6 +3522,7 @@ class WalkGuardApp:
         tk.Label(ign, text="Not a call — ignore mic/camera use by:", bg=PALETTE["surface"], fg=PALETTE["muted"],
                  font=("Segoe UI", 9)).pack(side="left")
         self.var_ignore_apps = tk.StringVar(value=self.settings.ignore_call_apps)
+        self.var_ignore_apps.trace_add("write", lambda *_a: self._on_setting_edited())
         self._entry(ign, self.var_ignore_apps, 34).pack(side="left", padx=(8, 0))
         self.call_detect_lbl = tk.Label(ign, text="", bg=PALETTE["surface"], fg=PALETTE["muted"], font=("Segoe UI", 8))
         self.call_detect_lbl.pack(side="left", padx=(10, 0))
@@ -3296,7 +3535,7 @@ class WalkGuardApp:
 
         # --- Working hours
         h_card = self._card(parent)
-        h_card.pack(fill="x")
+        h_card.pack(fill="x", pady=(0, 10))
         self._section_label(h_card, "WORKING HOURS").pack(anchor="w", padx=18, pady=(12, 8))
         row = tk.Frame(h_card, bg=PALETTE["surface"])
         row.pack(fill="x", padx=18)
@@ -3307,7 +3546,7 @@ class WalkGuardApp:
             var = tk.StringVar(value=getattr(self.settings, key))
             ent = self._entry(row, var, 6)
             ent.pack(side="left")
-            var.trace_add("write", lambda *_a, k=key: self._mark_setting_ok(k))
+            var.trace_add("write", lambda *_a, k=key: self._on_setting_edited(k))
             self.setting_vars[key] = var
             self.setting_spinboxes[key] = ent
         self._check(row, "Weekdays only", "weekdays_only").pack(side="left", padx=(18, 0))
@@ -3316,6 +3555,23 @@ class WalkGuardApp:
             "Outside these hours there are no reminders and the timer is off; a fresh timer starts when "
             "your day begins. Use 24-hour HH:MM; overnight ranges like 22:00 → 06:00 work too.",
         ).pack(fill="x", padx=18, pady=(6, 12))
+
+        # --- App
+        a_card = self._card(parent)
+        a_card.pack(fill="x")
+        self._section_label(a_card, "APP & DATA").pack(anchor="w", padx=18, pady=(12, 8))
+        a_row = tk.Frame(a_card, bg=PALETTE["surface"])
+        a_row.pack(fill="x", padx=18, pady=(0, 14))
+        self.startup_btn = make_flat_button(
+            a_row, "", PALETTE["surface_alt"], PALETTE["text"], self._on_toggle_startup, padx=14, pady=6
+        )
+        self._refresh_startup_btn()
+        if IS_WINDOWS and winreg is not None:
+            self.startup_btn.pack(side="left", padx=(0, 8))
+        make_flat_button(
+            a_row, "Open Data Folder", PALETTE["surface_alt"], PALETTE["text"], self._on_open_data_folder,
+            padx=14, pady=6,
+        ).pack(side="left")
 
     HISTORY_LIMIT = 500
 
@@ -3328,7 +3584,7 @@ class WalkGuardApp:
         if total > len(events):
             self.history_count_lbl.configure(text=f"Showing latest {len(events)} of {total} — use Export CSV for all")
         else:
-            self.history_count_lbl.configure(text=f"{total} event(s)")
+            self.history_count_lbl.configure(text=plural(total, "event"))
         if not events:
             self.history_tree.insert(
                 "", "end",
@@ -3390,7 +3646,7 @@ class WalkGuardApp:
 
         e = self.engine
         busy_kind = (e.busy_label or "").partition("|")[0]
-        busy_word = "CALL" if busy_kind == "call" else "PRESENTATION"
+        busy_word = {"call": "CALL", "fullscreen": "FULL-SCREEN APP"}.get(busy_kind, "PRESENTATION")
         timer_state = st in TIMER_STATES
         if e.on_natural_break:
             main_txt, sub_txt = "AWAY", "ON A BREAK — TIMER RESTARTS ON RETURN"
@@ -3414,7 +3670,7 @@ class WalkGuardApp:
             main_txt = fmt_mmss(self.engine.remaining_seconds())
             sub_txt = (
                 "PAUSED" if self.engine.paused else
-                f"IN A {busy_word} — STILL COUNTS AS SITTING" if (e.busy_label and timer_state) else
+                f"UNTIL REMINDER\n(HELD: {busy_word})" if (e.busy_label and timer_state) else
                 "UNTIL WALK REMINDER" if st == STATE_WORK else
                 f"SNOOZE (+{s.snooze_label()}) LEFT" if st == STATE_SNOOZE else
                 "HONEST WALK MONITOR"
@@ -3423,10 +3679,11 @@ class WalkGuardApp:
         # Shrink the big number for hh:mm:ss so it stays inside the ring.
         main_pt = 34 if len(main_txt) <= 6 else 26
         main_pt = max(14, int(round(main_pt * (size / float(self.px(300))))))
+        sub_pt = max(8, min(11, int(round(8 * size / float(self.px(300))))))
         c.create_text(cx, cy - 10 * k, text=main_txt, fill=PALETTE["text"], font=("Segoe UI", main_pt, "bold"))
         c.create_text(
-            cx, cy + 30 * k, text=sub_txt, fill=PALETTE["muted"], font=("Segoe UI", 8, "bold"),
-            width=int(r * 1.5), justify="center",
+            cx, cy + 20 * k, text=sub_txt, fill=PALETTE["muted"], font=("Segoe UI", sub_pt, "bold"),
+            width=int(r * 1.55), justify="center", anchor="n",
         )
 
         pill_text = {
@@ -3448,12 +3705,14 @@ class WalkGuardApp:
         elif timer_state and e.reminder_held:
             pill_text, ring_color = "WALK DUE", PALETTE["amber"]
         elif e.busy_label and timer_state and not e.paused:
-            pill_text = "IN A CALL" if busy_kind == "call" else "PRESENTING"
+            pill_text = {"call": "IN A CALL", "fullscreen": "FULL SCREEN"}.get(busy_kind, "PRESENTING")
         if st == STATE_PROMPT_AWAY:
             ring_color = PALETTE["purple"]
         # Tk draws nothing for an arc of exactly 360°, so cap just below it.
         extent = max(-359.9, -360.0 * self.engine.progress_fraction())
-        if abs(extent) >= 1.0:
+        if extent <= -359.0:
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring_color, width=ring_w)  # no seam
+        elif abs(extent) >= 1.0:
             c.create_arc(
                 cx - r, cy - r, cx + r, cy + r,
                 start=90, extent=extent, style="arc", outline=ring_color, width=ring_w,
@@ -3479,6 +3738,14 @@ class WalkGuardApp:
         active_s = int(round(self.engine.active_seconds_during_walk))
         limit_s = s.effective_cheat_threshold_seconds()
         grace_s = s.effective_grace_seconds()
+
+        # Default subtitle; the states below that need something else replace it.
+        due = ""
+        counting = not (e.paused or e.off_hours or e.reminder_held or e.maybe_away or e.locked)
+        if st == STATE_WORK and counting and e.remaining_seconds() >= 60:
+            due_at = dt.datetime.now() + dt.timedelta(seconds=e.remaining_seconds())
+            due = f"   •   next around {clock_time(due_at)}"
+        self.phase_subtitle.configure(text=f"Walk {s.walk_label()} every {s.work_label()}{due}")
 
         if st == STATE_WALK_MONITORING:
             el = int(self.engine.elapsed_seconds())
@@ -3521,7 +3788,8 @@ class WalkGuardApp:
                 + (", weekdays" if s.weekdays_only else "") + "). A fresh timer starts when your day begins.",
                 fg=PALETTE["muted"],
             )
-            self.phase_subtitle.configure(text="Timer off — enjoy your evening.")
+            nxt = s.next_work_start(dt.datetime.now())
+            self.phase_subtitle.configure(text=f"Timer off until {friendly_when(nxt)}." if nxt else "Timer off.")
             self.idle_live_lbl.configure(text="")
         elif e.maybe_away:
             self.monitor_status_lbl.configure(
@@ -3532,11 +3800,13 @@ class WalkGuardApp:
         elif timer_state and e.busy_label:
             held = " Your walk is due — it'll pop up when it ends." if e.reminder_held else ""
             self.monitor_status_lbl.configure(
-                text=f"You're in a {describe_busy(e.busy_label)} — {fmt_minutes(e.busy_seconds())} so far. "
+                text=f"You're in a {describe_busy(e.busy_label)}"
+                + (f" — {fmt_minutes(e.busy_seconds())} so far. " if e.busy_seconds() >= 60 else ". ") +
                 f"Reminders wait until it's over; the timer keeps counting.{held}",
                 fg=PALETTE["amber"],
             )
-            self.idle_live_lbl.configure(text=f"Sitting for {fmt_minutes(e.seated_seconds)}")
+            self.idle_live_lbl.configure(
+                text=f"Sitting for {fmt_minutes(e.seated_seconds)}" if e.seated_seconds >= 60 else "")
         elif timer_state and e.reminder_held == "idle":
             self.monitor_status_lbl.configure(
                 text="Your walk is due. The reminder will pop up as soon as you're back at the keyboard.",
@@ -3555,7 +3825,6 @@ class WalkGuardApp:
                 text="Standby — activates automatically when you choose 'I'll do it now'.",
                 fg=PALETTE["muted"],
             )
-            self.phase_subtitle.configure(text=f"Walk {s.walk_label()} every {s.work_label()}")
             if timer_state and e.seated_seconds >= 60:
                 self.idle_live_lbl.configure(
                     text=f"Sitting for {fmt_minutes(e.seated_seconds)}   •   Laptop idle: {idle_s}s")
@@ -3567,6 +3836,12 @@ class WalkGuardApp:
 
         bc = self.cheat_bar_canvas
         bc.delete("all")
+        show_bar = st in (STATE_WALK_MONITORING, STATE_CAUGHT)
+        if show_bar != bool(bc.winfo_manager()):
+            if show_bar:
+                bc.pack(fill="x", padx=16, pady=(0, 14))
+            else:
+                bc.pack_forget()
         bar_w = max(1, bc.winfo_width())
         ratio = min(1.0, active_s / max(1, limit_s)) if st in (STATE_WALK_MONITORING, STATE_CAUGHT) else 0.0
         bar_col = PALETTE["green"] if ratio < 0.4 else (PALETTE["amber"] if ratio < 0.8 else PALETTE["red"])
@@ -3577,7 +3852,10 @@ class WalkGuardApp:
             if self._mini_time_lbl:
                 self._mini_time_lbl.configure(text=main_txt, fg=ring_color)
             if self._mini_state_lbl:
-                self._mini_state_lbl.configure(text=pill_text)
+                # "WALK DUE / WALK DUE" says nothing; say why instead.
+                self._mini_state_lbl.configure(
+                    text=pill_text if main_txt[0].isdigit() else sub_txt.replace("\n", " "))
+                self._fit_mini_window()
 
     def _update_action_buttons(self) -> None:
         st = self.engine.state
@@ -3607,12 +3885,10 @@ class WalkGuardApp:
             self.walk_now_btn.configure(text="Walk Now")
             _style_button(self.walk_now_btn, PALETTE["green"], DARK_TEXT)
 
-        walking = st in (STATE_WALK_MONITORING, STATE_AWAITING_RETURN)
-        self.test_prompt_btn.configure(state="disabled" if walking else "normal")
+        can_preview = st in TIMER_STATES
+        self.test_prompt_btn.configure(state="normal" if can_preview else "disabled")
         _style_button(
-            self.test_prompt_btn,
-            PALETTE["surface_alt"] if walking else PALETTE["accent"],
-            PALETTE["muted"] if walking else DARK_TEXT,
+            self.test_prompt_btn, PALETTE["surface_alt"], PALETTE["text"] if can_preview else PALETTE["muted"]
         )
         _style_button(
             self.pause_btn,
@@ -3709,31 +3985,31 @@ class WalkGuardApp:
         held = ctx.get("held_for")
         if held == "busy":
             kind = (ctx.get("busy_label") or "").partition("|")[0]
-            noun = "call" if kind == "call" else "presentation"
             lasted = int(ctx.get("busy_seconds", 0))
             lasted_txt = f"It lasted {fmt_minutes(lasted)}. " if lasted >= 60 else ""
             return (
-                f"Your {noun} just ended — time to stretch your legs!",
+                {
+                    "call": "Your call just ended — time to stretch your legs!",
+                    "fullscreen": "Good stopping point — time to stretch your legs!",
+                }.get(kind, "Your presentation just ended — time to stretch your legs!"),
                 f"We held your reminder so we wouldn't interrupt. {lasted_txt}{self._sitting_line()}",
             )
         if held == "idle":
             return ("Welcome back — your walk is due!", f"It came due while you were away. {self._sitting_line()}")
         return (None, self._sitting_line())
 
-    def _handle_engine_event(self, event: str, *, test: bool = False) -> None:
+    def _handle_engine_event(self, event: str) -> None:
         s = self.settings
         if event == "show_initial_prompt":
             self._hide_banner()
             if s.sound_enabled:
                 play_chime("remind")
             heading, intro = self._held_intro()
-            if test:
-                heading, intro = None, "This is what your walk reminder looks like."
             heading = heading or f"Time for your {s.walk_label()} walk!"
             self._send_win11_notification(heading, f"{intro} Walk now or later?")
             self._show_popup(
                 title="WalkGuard — Time to Walk!",
-                badge="TEST REMINDER" if test else "WALK REMINDER",
+                badge="WALK REMINDER",
                 badge_color=PALETTE["green"],
                 heading=heading,
                 body=(
@@ -3777,13 +4053,21 @@ class WalkGuardApp:
 
         elif event == "show_away_prompt":
             self._hide_banner()
-            away = int(self.engine.last_away_info.get("away_seconds", 0))
+            info = self.engine.last_away_info
+            away = int(info.get("away_seconds", 0))
+            unverified = bool(info.get("unverified_walk"))
             self._show_popup(
                 title="WalkGuard — Welcome back",
-                badge="WERE YOU AWAY?",
+                badge="DID YOU WALK?" if unverified else "WERE YOU AWAY?",
                 badge_color=PALETTE["purple"],
-                heading=f"Welcome back! No keyboard or mouse for {fmt_away(away)}.",
+                heading=(
+                    f"You started a walk {fmt_minutes(away)} ago." if unverified
+                    else f"Welcome back! No keyboard or mouse for {fmt_minutes(away)}."
+                ),
                 body=(
+                    "WalkGuard was closed when it finished, so it couldn't be verified. "
+                    "How should this time count?"
+                ) if unverified else (
                     "Your screen stayed unlocked, so WalkGuard can't tell whether you stepped away or "
                     "were reading / watching something. How should this time count?\n\n"
                     "Tip: lock your screen with Win+L when you leave and WalkGuard will know automatically."
@@ -3800,16 +4084,25 @@ class WalkGuardApp:
             popup = self._active_popup
             if popup is None or not popup.winfo_exists():
                 # The reminder window is gone (shouldn't happen) — bring it back.
-                self._handle_engine_event(
-                    "show_initial_prompt" if self.engine.state == STATE_PROMPT_INITIAL else "show_snooze_prompt"
-                )
+                self._handle_engine_event({
+                    STATE_PROMPT_INITIAL: "show_initial_prompt",
+                    STATE_PROMPT_AFTER_SNOOZE: "show_snooze_prompt",
+                    STATE_PROMPT_AWAY: "show_away_prompt",
+                    STATE_CAUGHT: "caught_using_laptop",
+                }.get(self.engine.state, ""))
                 return
             if s.sound_enabled:
                 play_chime("remind")
-            self._send_win11_notification(
-                "Your walk is still waiting",
-                f"{self._sitting_line()} Pick an option in the WalkGuard reminder.",
-            )
+            if self.engine.state in PROMPT_STATES:
+                self._send_win11_notification(
+                    "Your walk is still waiting",
+                    f"{self._sitting_line()} Pick an option in the WalkGuard reminder.",
+                )
+            else:
+                self._send_win11_notification(
+                    "WalkGuard is waiting for your answer",
+                    "Your timer is on hold until you pick an option in the WalkGuard popup.",
+                )
             try:
                 popup.deiconify()
                 popup.lift()
@@ -3885,6 +4178,10 @@ class WalkGuardApp:
 
         elif event == "natural_break_reset":
             self._close_active_popup()
+            if s.is_outside_working_hours(dt.datetime.now()):
+                self._hide_banner()  # no timer to announce
+                self._refresh_all_views()
+                return
             self._show_banner(
                 f"Welcome back! You were away for a while, so your {s.work_label()} timer started fresh.",
                 "",
@@ -3935,12 +4232,12 @@ class WalkGuardApp:
             if self.settings.sound_enabled:
                 play_chime("success")
             self._send_win11_notification(
-                "Daily goal reached 🎉", f"{walks} walks today — your goal was {goal}. Nice work!"
+                "Daily goal reached 🎉", f"{plural(walks, 'walk')} today — your goal was {goal}. Nice work!"
             )
 
     @staticmethod
     def _week_summary_text(summary: Dict[str, Any], goal: int) -> str:
-        parts = [f"{summary['walks']} walks ({summary['walk_minutes']:.0f} min)"]
+        parts = [f"{plural(summary['walks'], 'walk')} ({summary['walk_minutes']:.0f} min)"]
         if summary["honesty_rate"] is not None:
             parts.append(f"honesty {summary['honesty_rate']:.0f}%")
         if goal > 0:
@@ -4076,10 +4373,28 @@ class WalkGuardApp:
         self._refresh_all_views()
 
     def _on_test_prompt(self) -> None:
-        if self.engine.state in (STATE_WALK_MONITORING, STATE_AWAITING_RETURN):
+        """Show what a reminder looks like. Nothing is logged and the timer keeps running."""
+        if self.engine.state not in TIMER_STATES:
             return
-        ev = self.engine.trigger_prompt_now()
-        self._handle_engine_event(ev, test=True)
+        s = self.settings
+        if s.sound_enabled:
+            play_chime("remind")
+        self._show_popup(
+            title="WalkGuard — Reminder Preview",
+            badge="PREVIEW",
+            badge_color=PALETTE["accent"],
+            heading=f"Time for your {s.walk_label()} walk!",
+            body=(
+                "This is what your walk reminder looks like. It's only a preview: 'Later' and 'Skip' "
+                "just close it, nothing is recorded, and your timer keeps running.\n\n"
+                "'I'll Do It Now' does start a real walk."
+            ),
+            buttons=[
+                ("I'll Do It Now  (Start Honesty Monitor)", PALETTE["green"], self._popup_walk_now),
+                (f"Later (+{s.snooze_label()})", PALETTE["amber"], self._close_active_popup),
+                ("Skip This Walk", PALETTE["surface_alt"], self._close_active_popup),
+            ],
+        )
 
     def _on_im_back(self) -> None:
         if self.engine.confirm_return_manually() is not None:
@@ -4106,11 +4421,37 @@ class WalkGuardApp:
         if sb is not None:
             sb.configure(highlightbackground=PALETTE["surface_alt"])
 
+    def _on_setting_edited(self, key: Optional[str] = None) -> None:
+        if key:
+            self._mark_setting_ok(key)
+        if self._status_after_id is not None:
+            self.root.after_cancel(self._status_after_id)
+            self._status_after_id = None
+        self._show_unsaved_state()
+
+    def _has_unsaved_settings(self) -> bool:
+        s = self.settings
+        return (
+            any(v.get().strip() != str(getattr(s, k)) for k, v in self.setting_vars.items())
+            or any(bool(v.get()) != bool(getattr(s, k)) for k, v in self.bool_vars.items())
+            or self.var_ignore_apps.get().strip() != s.ignore_call_apps
+        )
+
+    def _show_unsaved_state(self) -> None:
+        self.settings_status_lbl.configure(
+            text="Unsaved changes" if self._has_unsaved_settings() else "", fg=PALETTE["amber"]
+        )
+
     def _flash_status(self, text: str, color: str, ms: int = 4000) -> None:
         self.settings_status_lbl.configure(text=text, fg=color)
         if self._status_after_id is not None:
             self.root.after_cancel(self._status_after_id)
-        self._status_after_id = self.root.after(ms, lambda: self.settings_status_lbl.configure(text=""))
+
+        def _done() -> None:
+            self._status_after_id = None
+            self._show_unsaved_state()
+
+        self._status_after_id = self.root.after(ms, _done)
 
     def _on_save_settings(self) -> None:
         values: Dict[str, Any] = {}
@@ -4135,6 +4476,14 @@ class WalkGuardApp:
             else:
                 values[key] = norm
                 self.setting_vars[key].set(norm)
+        if (
+            not errors
+            and self.bool_vars["working_hours_enabled"].get()
+            and values["work_day_start"] == values["work_day_end"]
+        ):
+            errors.append("Working hours: start and end are the same")
+            for key in ("work_day_start", "work_day_end"):
+                self.setting_spinboxes[key].configure(highlightbackground=PALETTE["red"])
         if errors:
             self._flash_status("Please fix: " + ";  ".join(errors), PALETTE["red"], ms=8000)
             return
@@ -4149,23 +4498,27 @@ class WalkGuardApp:
         self.settings = self.engine.settings
         self._busy_cache = (float("-inf"), None)
         self._btn_state_key = ()
+        self._sync_settings_form()
         self._refresh_all_views()
         self._flash_status("Settings saved ✓", PALETTE["green"])
 
+    def _fill_settings_form(self, src: AppSettings) -> None:
+        for key, var in self.setting_vars.items():
+            var.set(str(getattr(src, key)))
+        for key, bvar in self.bool_vars.items():
+            bvar.set(bool(getattr(src, key)))
+        self.var_ignore_apps.set(src.ignore_call_apps)
+
+    def _sync_settings_form(self) -> None:
+        self._fill_settings_form(self.settings)  # show the values as actually stored
+
     def _on_restore_defaults(self) -> None:
-        d = AppSettings()
-        for key, _label in self.SETTING_FIELDS:
-            self.setting_vars[key].set(str(getattr(d, key)))
-        self.setting_vars["work_day_start"].set(d.work_day_start)
-        self.setting_vars["work_day_end"].set(d.work_day_end)
-        for key in self.BOOL_FIELDS:
-            self.bool_vars[key].set(bool(getattr(d, key)))
-        self.var_ignore_apps.set(d.ignore_call_apps)
-        self._flash_status("Defaults filled in — click Save Settings to apply.", PALETTE["amber"], ms=6000)
+        self._fill_settings_form(AppSettings())
+        self._flash_status("Defaults filled in — click Save to apply.", PALETTE["amber"], ms=6000)
 
     def _refresh_startup_btn(self) -> None:
         self.startup_btn.configure(
-            text="Disable Win11 Startup" if is_startup_enabled() else "Run on Win11 Startup (Minimized)"
+            text="Don't start with Windows" if is_startup_enabled() else "Start with Windows (in the tray)"
         )
 
     def _on_toggle_startup(self) -> None:
@@ -4199,7 +4552,7 @@ class WalkGuardApp:
         except OSError as exc:
             messagebox.showerror("Export Failed", f"Couldn't write to:\n{path}\n\n{exc}")
             return
-        messagebox.showinfo("Export Complete", f"Exported {count} tracked events to:\n{path}")
+        messagebox.showinfo("Export Complete", f"Exported {plural(count, 'tracked event')} to:\n{path}")
 
     def _on_open_data_folder(self) -> None:
         folder = self.db.db_path.parent
@@ -4229,7 +4582,8 @@ class WalkGuardApp:
             pass
         mini.resizable(False, False)
 
-        frame = tk.Frame(mini, bg=PALETTE["surface"], highlightbackground=PALETTE["border"], highlightthickness=1)
+        frame = tk.Frame(mini, bg=PALETTE["surface"], highlightbackground=PALETTE["border"],
+                         highlightcolor=PALETTE["border"], highlightthickness=1)
         frame.pack(fill="both", expand=True)
 
         left = tk.Frame(frame, bg=PALETTE["surface"], cursor="hand2")
@@ -4262,6 +4616,17 @@ class WalkGuardApp:
         apply_win11_dark_titlebar(mini)
         self._mini_window = mini
         self._render_timer_ring()
+
+    def _fit_mini_window(self) -> None:
+        """Widen the pill when its text needs it (never narrower than the default)."""
+        mini = self._mini_window
+        if mini is None:
+            return
+        want = max(self.px(220), mini.winfo_reqwidth())
+        have = mini.winfo_width()
+        if have > 1 and want != have:
+            # Keep the right edge where the user put it.
+            mini.geometry(f"{want}x{mini.winfo_reqheight()}+{mini.winfo_x() - (want - have)}+{mini.winfo_y()}")
 
     def run(self) -> None:
         self.root.mainloop()
