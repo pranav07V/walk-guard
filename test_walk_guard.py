@@ -792,6 +792,7 @@ class TestWalkGuardApp(unittest.TestCase):
             mock.patch.object(wg, "presenting_kind", lambda: "presentation"),  # popups never steal focus
             mock.patch.object(wg, "apps_using_mic_or_camera", lambda: []),
             mock.patch.object(wg, "start_show_request_listener", lambda _cb: None),
+            mock.patch.object(wg.updates, "fetch_latest", lambda _v: None),  # never the network
             mock.patch.object(wg.messagebox, "askyesno", lambda *_a, **_k: True),
         ):
             p.start()
@@ -889,6 +890,114 @@ class TestWalkGuardApp(unittest.TestCase):
             wg.AppSettings(working_hours_enabled=True, work_day_start="09:00", work_day_end="9:00"))
         self.app._on_save_settings()
         self.assertFalse(self.app.settings.working_hours_enabled)
+
+    # ---- updates
+
+    RELEASE = wg.updates.Release("99.0.0", "https://example.invalid", 1, "0" * 64)
+
+    def offer_update(self, state=None):
+        app = self.app
+        self.addCleanup(lambda: (app.updater._set(state=wg.updates.IDLE, release=None, installer=None, error="")))
+        app.updater._set(state=state or wg.updates.AVAILABLE, release=self.RELEASE,
+                         installer=Path(self.tmpdir.name) / "setup.exe")
+        return app
+
+    def test_update_card_and_header_follow_the_updater(self) -> None:
+        app = self.app
+        self.assertEqual(app.header_update_btn.winfo_manager(), "")
+        self.offer_update()
+        self.assertEqual(app.header_update_btn.cget("text"), "Update to 99.0.0")
+        self.assertEqual(app.header_update_btn.winfo_manager(), "pack")
+        self.assertEqual(app.update_btn.cget("text"), "Open Download Page")  # running from source
+        for state in (wg.updates.CHECKING, wg.updates.DOWNLOADING, wg.updates.INSTALLING):
+            app.updater._set(state=state)
+            self.assertEqual(app.update_btn.cget("state"), "disabled")
+        app.updater._set(state=wg.updates.AVAILABLE, error="No internet")
+        self.assertEqual(app.update_status_lbl.cget("text"), "No internet")
+        self.assertEqual(app.update_btn.cget("state"), "normal")
+
+    def test_finished_download_never_interrupts(self) -> None:
+        app = self.offer_update(wg.updates.READY)
+        with mock.patch.object(app, "_install_update") as install:
+            for state in (wg.STATE_WALK_MONITORING, wg.STATE_AWAITING_RETURN) + wg.ANSWER_STATES:
+                self.engine.state = state
+                app._on_update_downloaded()
+            self.engine.start_work_timer()
+            app.setting_vars["work_minutes"].set("45")
+            app._on_update_downloaded()
+            install.assert_not_called()
+            app._fill_settings_form(app.settings)
+            app._on_update_downloaded()
+            install.assert_called_once()
+
+    def test_install_quits_only_if_the_installer_started(self) -> None:
+        for started in (False, True):
+            with self.subTest(started=started):
+                app = self.offer_update(wg.updates.READY)
+                with mock.patch.object(app.updater, "install", lambda done: done(started)), \
+                        mock.patch.object(app, "_shut_down") as shut_down:
+                    app._install_update()
+                self.assertEqual(shut_down.called, started)
+                self.assertEqual(app.db.get_meta("update_pending"), "99.0.0" if started else None)
+        app.db.set_meta("update_pending", None)
+
+    def test_first_start_after_an_update_says_how_it_went(self) -> None:
+        app = self.app
+        folder = app.updater.folder
+        folder.mkdir(exist_ok=True)
+        used = folder / "WalkGuard-Setup-1.0.0.exe"
+        for pending, words, kept in (("99.0.0", "didn't finish", True), (wg.APP_VERSION, "Updated to", False)):
+            with self.subTest(pending=pending):
+                used.write_bytes(b"x")
+                app.db.set_meta("update_pending", pending)
+                app._finish_last_update()
+                self.assertIn(words, app.update_status_lbl.cget("text"))
+                self.assertEqual(used.exists(), kept)
+                self.assertIsNone(app.db.get_meta("update_pending"))
+        app._update_result = ("", "")
+
+    def test_background_check_runs_once_a_day_and_notifies_once(self) -> None:
+        app = self.offer_update()
+        checks, notes = [], []
+
+        def fake_check(done, quiet=False):
+            checks.append(quiet)
+            done(True)
+
+        with mock.patch.object(app.updater, "check", fake_check), \
+                mock.patch.object(app, "_send_win11_notification", lambda *a: notes.append(a)):
+            app.db.set_meta("last_update_check", None)
+            app._auto_check_updates()
+            app._auto_check_updates()  # just checked
+            self.assertEqual((checks, len(notes)), ([True], 1))
+            for last in ("0", "9999999999999", "garbage"):  # long ago, clock set back, damaged
+                app.db.set_meta("last_update_check", last)
+                app._auto_check_updates()
+            self.assertEqual((len(checks), len(notes)), (4, 1))
+            app.settings.auto_update_check = False
+            app.db.set_meta("last_update_check", None)
+            app._auto_check_updates()
+            self.assertEqual(len(checks), 4)
+
+
+class TestSingleInstance(unittest.TestCase):
+    def test_second_launch_waits_for_a_copy_that_is_still_starting(self) -> None:
+        signals = iter([False, False, True])
+        with mock.patch.object(wg, "acquire_single_instance_mutex", lambda: (False, None)), \
+                mock.patch.object(wg, "signal_existing_instance", lambda: next(signals)):
+            self.assertEqual(wg.become_or_signal_instance(5), (False, None, True))
+
+    def test_second_launch_takes_over_from_a_copy_that_is_quitting(self) -> None:
+        mutex = iter([(False, None), (True, "handle")])
+        with mock.patch.object(wg, "acquire_single_instance_mutex", lambda: next(mutex)), \
+                mock.patch.object(wg, "signal_existing_instance", lambda: False):
+            self.assertEqual(wg.become_or_signal_instance(5), (True, "handle", False))
+
+    def test_gives_up_when_the_other_copy_never_answers(self) -> None:
+        with mock.patch.object(wg, "acquire_single_instance_mutex", lambda: (False, None)), \
+                mock.patch.object(wg, "signal_existing_instance", lambda: False):
+            self.assertEqual(wg.become_or_signal_instance(0.3), (False, None, False))
+
 
 
 if __name__ == "__main__":

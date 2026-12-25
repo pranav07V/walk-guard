@@ -1,0 +1,92 @@
+name: Test and release
+
+# Every push and pull request runs the tests. A push to main whose APP_VERSION has no
+# release yet also builds the installer, tries it out, and publishes it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest -v
+
+  release:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Is this version already released?
+        id: version
+        run: |
+          $version = python packaging/build.py --version
+          if ($LASTEXITCODE) { exit 1 }
+          $published = gh release list --limit 200 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { exit 1 }
+          $isNew = $published -notcontains "v$version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "new=$($isNew.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "WalkGuard $version, new: $isNew" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build
+        if: steps.version.outputs.new == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install -r packaging/requirements-build.txt
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+          python packaging/build.py --installer
+
+      - name: Install it, run it, uninstall it
+        if: steps.version.outputs.new == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Step($exe, $arguments) {
+            $p = Start-Process $exe -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode) { throw "$exe $arguments failed with exit code $($p.ExitCode)" }
+          }
+          $app = "$env:LOCALAPPDATA\Programs\WalkGuard"
+          Invoke-Step dist\WalkGuard-Setup.exe '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          Invoke-Step "$app\WalkGuard.exe" '--self-test'
+          Invoke-Step "$app\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES'
+
+      - name: Publish
+        if: steps.version.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$env:VERSION" dist/WalkGuard-Setup.exe --target $env:GITHUB_SHA --title "WalkGuard $env:VERSION" --generate-notes
+          exit $LASTEXITCODE

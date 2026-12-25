@@ -1,39 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
-
+# Built by packaging/build.py. A folder build (not one file) starts in about a second,
+# because nothing has to be unpacked first; the installer turns it into a single download.
 
 a = Analysis(
     ['WalkGuard.py'],
-    pathex=[],
-    binaries=[],
+    pathex=[SPECPATH],
     datas=[],
     hiddenimports=[],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    optimize=0,
+    excludes=['numpy', 'unittest', 'pydoc', 'test'],
 )
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='WalkGuard',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
+    upx=False,  # packed files are slower to start and upset antivirus tools
     icon=['WalkGuard.ico'],
+    version='build/version_info.txt',
 )
+coll = COLLECT(exe, a.binaries, a.datas, name='WalkGuard', upx=False)

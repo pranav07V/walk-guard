@@ -1,0 +1,5 @@
+# Built by packaging/build.py or GitHub Actions; released files live on GitHub Releases.
+/build/
+/dist/
+__pycache__/
+*.pyc

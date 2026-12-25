@@ -27,14 +27,19 @@ import os
 import platform
 import queue
 import sqlite3
+import ssl
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import types
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import walkguard_updater as updates
 
 try:
     import tkinter as tk
@@ -69,6 +74,8 @@ else:
 
 
 APP_NAME = "WalkGuard"
+# Raising this number and pushing to main is what publishes a new version (see README).
+APP_VERSION = "1.1.0"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DATA_DIR_ENV = "WALKGUARD_DATA_DIR"  # Optional override (portable installs / testing)
 
@@ -147,6 +154,42 @@ def signal_existing_instance() -> bool:
             kernel32.CloseHandle(handle)
     except Exception:
         return False
+
+
+def create_show_event() -> Any:
+    """Create the "show your window" event early, so a second launch can signal us while we load."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        return _kernel32().CreateEventW(None, False, False, SHOW_EVENT_NAME)
+    except Exception:
+        return None
+
+
+def close_handle(handle: Any) -> None:
+    if IS_WINDOWS and handle:
+        try:
+            _kernel32().CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def become_or_signal_instance(timeout: float = 6.0) -> Tuple[bool, Any, bool]:
+    """Become the running copy, or ask the existing one to show itself.
+
+    Returns (acquired, mutex_handle, signalled). Keeps trying for a few seconds, because
+    the other copy may be just starting (not listening yet) or just quitting.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        acquired, handle = acquire_single_instance_mutex()
+        if acquired:
+            return True, handle, False
+        if signal_existing_instance():
+            return False, None, True
+        if time.monotonic() >= deadline:
+            return False, None, False
+        time.sleep(0.2)
 
 
 def start_show_request_listener(on_request: Callable[[], None]) -> Optional[threading.Event]:
@@ -491,8 +534,8 @@ def repair_startup_entry_if_moved() -> None:
     Only done for the packaged .exe, so running the script from a dev checkout never
     rewrites the user's real Startup entry.
     """
-    if not getattr(sys, "frozen", False):
-        return
+    if not getattr(sys, "frozen", False) or os.environ.get(DATA_DIR_ENV):
+        return  # a copy with its own data folder is not the one Windows starts
     current = _read_startup_command()
     if current is None:
         return
@@ -553,6 +596,8 @@ class AppSettings:
     work_day_start: str = "09:00"
     work_day_end: str = "18:00"
     weekdays_only: bool = True
+    # Ask GitHub once a day whether a newer version exists (nothing is installed by itself).
+    auto_update_check: bool = True
 
     def effective_work_seconds(self) -> int:
         return 12 if self.demo_mode else max(1, self.work_minutes) * 60
@@ -2303,6 +2348,10 @@ class WalkGuardApp:
         self._heatmap_after_id: Optional[str] = None
         self._last_chart_rows: List[Dict[str, Any]] = []
         self._show_listener_stop: Optional[threading.Event] = None
+        self.updater = updates.Updater(
+            APP_VERSION, self.db.db_path.parent / "updates", self._post, self._render_update_state
+        )
+        self._update_result: Tuple[str, str] = ("", "")  # how the last update went: text, colour
 
         self._configure_ttk_styles()
         self._build_layout()
@@ -2324,6 +2373,8 @@ class WalkGuardApp:
         if restore_event:
             self.root.after(500, lambda: self._handle_engine_event(restore_event))
         self.root.after(4000, self._maybe_weekly_summary)
+        self._finish_last_update()
+        self.root.after(20_000, self._auto_check_updates)
 
         if start_minimized and self._tray_icon is not None:
             self.root.withdraw()
@@ -2441,6 +2492,14 @@ class WalkGuardApp:
                     enabled=lambda _item: self.engine.state in TIMER_STATES,
                 ),
                 pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    lambda _item: (
+                        f"Update to {self.updater.release.version}…" if self.updater.release
+                        else "Check for Updates"
+                    ),
+                    _action(self._on_tray_update),
+                    enabled=lambda _item: not self.updater.busy,
+                ),
                 pystray.MenuItem("Quit WalkGuard", _action(self._quit_completely)),
             )
             self._tray_icon = pystray.Icon(
@@ -2475,7 +2534,8 @@ class WalkGuardApp:
                 if img is not None:
                     self._tray_icon.icon = img
                     self._tray_last_color = ring_color
-            menu_key = (self.engine.state, self.engine.paused, self.settings.walk_label())
+            menu_key = (self.engine.state, self.engine.paused, self.settings.walk_label(),
+                        self.updater.state, self.updater.release)
             if menu_key != self._tray_last_menu_key:
                 self._tray_last_menu_key = menu_key
                 self._tray_icon.update_menu()
@@ -2540,6 +2600,9 @@ class WalkGuardApp:
                 icon="warning",
             ):
                 return
+        self._shut_down()
+
+    def _shut_down(self) -> None:
         self._quitting = True
         self.engine.autosave(force=True)
         self._close_active_popup()
@@ -2673,6 +2736,11 @@ class WalkGuardApp:
             right_h, "Mini Pill", PALETTE["surface_alt"], PALETTE["text"],
             self._open_mini_mode, padx=12, pady=6,
         ).pack(side="right", padx=4)
+
+        # Appears only when a new version is out.
+        self.header_update_btn = make_flat_button(
+            right_h, "", PALETTE["green"], DARK_TEXT, self._show_update_card, padx=12, pady=6,
+        )
 
         nav = tk.Frame(self.root, bg=PALETTE["bg"])
         nav.pack(fill="x", padx=20, pady=(12, 6))
@@ -3324,6 +3392,7 @@ class WalkGuardApp:
     BOOL_FIELDS = (
         "sound_enabled", "always_on_top_popups", "minimize_to_tray", "demo_mode",
         "hold_during_calls", "log_away_breaks", "working_hours_enabled", "weekdays_only",
+        "auto_update_check",
     )
 
     def _build_history_page(self, parent: tk.Frame) -> None:
@@ -3559,7 +3628,27 @@ class WalkGuardApp:
         # --- App
         a_card = self._card(parent)
         a_card.pack(fill="x")
-        self._section_label(a_card, "APP & DATA").pack(anchor="w", padx=18, pady=(12, 8))
+        self._section_label(a_card, "APP, UPDATES & DATA").pack(anchor="w", padx=18, pady=(12, 8))
+        u_row = tk.Frame(a_card, bg=PALETTE["surface"])
+        u_row.pack(fill="x", padx=18)
+        self.update_btn = make_flat_button(
+            u_row, "Check for Updates", PALETTE["surface_alt"], PALETTE["text"], self._on_update_button,
+            padx=14, pady=6,
+        )
+        self.update_btn.pack(side="right")
+        self.whats_new_btn = make_flat_button(
+            u_row, "What's New", PALETTE["surface_alt"], PALETTE["text"], self._on_whats_new, padx=14, pady=6,
+        )
+        u_text = tk.Frame(u_row, bg=PALETTE["surface"])
+        u_text.pack(side="left", fill="x", expand=True)
+        tk.Label(u_text, text=f"WalkGuard {APP_VERSION}", bg=PALETTE["surface"], fg=PALETTE["text"],
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.update_status_lbl = self._hint(u_text, "")
+        self.update_status_lbl.configure(font=("Segoe UI", 9))
+        self.update_status_lbl.pack(fill="x")
+        self._check(
+            a_card, "Check for updates once a day (asks GitHub; nothing about you is sent)", "auto_update_check"
+        ).pack(anchor="w", padx=18, pady=(8, 10))
         a_row = tk.Frame(a_card, bg=PALETTE["surface"])
         a_row.pack(fill="x", padx=18, pady=(0, 14))
         self.startup_btn = make_flat_button(
@@ -3572,6 +3661,7 @@ class WalkGuardApp:
             a_row, "Open Data Folder", PALETTE["surface_alt"], PALETTE["text"], self._on_open_data_folder,
             padx=14, pady=6,
         ).pack(side="left")
+        self._render_update_state()
 
     HISTORY_LIMIT = 500
 
@@ -4564,6 +4654,157 @@ class WalkGuardApp:
         except Exception:
             messagebox.showinfo("WalkGuard Data", f"Your data is stored in:\n{folder}")
 
+    # ---- updates
+
+    def _render_update_state(self) -> None:
+        """Draw the updater's state: Settings card and header button."""
+        u = self.updater
+        version = u.release.version if u.release else ""
+        text, color = self._update_result
+        button, primary = "Check for Updates", False
+        if u.state == updates.CHECKING:
+            text, color, button = "Checking for updates…", PALETTE["muted"], "Checking…"
+        elif u.state == updates.CURRENT:
+            checked = (u.checked_at or dt.datetime.now()).strftime("%d %b, %H:%M")
+            text, color = f"You have the latest version. Last checked: {checked}.", PALETTE["green"]
+        elif u.state == updates.AVAILABLE:
+            text, color, primary = f"Version {version} is available.", PALETTE["green"], True
+            button = "Update and Restart" if updates.can_self_update() else "Open Download Page"
+        elif u.state == updates.DOWNLOADING:
+            text, color = f"Downloading version {version}… {u.percent}%", PALETTE["muted"]
+            button = "Downloading…"
+        elif u.state == updates.READY:
+            text = f"Version {version} is downloaded. WalkGuard restarts to finish; your timer is kept."
+            color, button, primary = PALETTE["green"], "Restart to Update", True
+        elif u.state == updates.INSTALLING:
+            text = f"Getting version {version} ready… Windows may scan it first, which can take a minute."
+            color, button = PALETTE["muted"], "Updating…"
+        if u.error:
+            text, color = u.error, PALETTE["amber"]
+        self.update_status_lbl.configure(text=text or "Updates are published on GitHub.", fg=color or PALETTE["muted"])
+        self.update_btn.configure(text=button, state="disabled" if u.busy else "normal")
+        if primary:
+            _style_button(self.update_btn, PALETTE["green"], DARK_TEXT)
+        else:
+            _style_button(self.update_btn, PALETTE["surface_alt"], PALETTE["text"])
+        if version:
+            self.whats_new_btn.pack(side="right", padx=(0, 8), after=self.update_btn)
+            self.header_update_btn.configure(text=f"Update to {version}")
+            self.header_update_btn.pack(side="right", padx=4)
+        else:
+            self.whats_new_btn.pack_forget()
+            self.header_update_btn.pack_forget()
+
+    def _show_update_card(self) -> None:
+        self._restore_from_tray()
+        self._switch_tab("settings")
+        self.root.update_idletasks()
+        self.settings_canvas.yview_moveto(1.0)
+
+    def _on_tray_update(self) -> None:
+        self._show_update_card()
+        if self.updater.release is None:
+            self._on_update_button()
+
+    def _on_whats_new(self) -> None:
+        self._open_web_page(self.updater.release.page if self.updater.release else updates.RELEASES_PAGE)
+
+    def _open_web_page(self, url: str) -> None:
+        if not webbrowser.open(url):
+            messagebox.showinfo("WalkGuard", f"Open this page in your browser:\n{url}")
+
+    def _on_update_button(self) -> None:
+        u = self.updater
+        if u.state == updates.READY:
+            self._install_update()
+        elif u.state == updates.AVAILABLE:
+            if updates.can_self_update():
+                u.download(on_ready=self._on_update_downloaded)
+            else:
+                self._on_whats_new()
+        else:
+            self._update_result = ("", "")
+            u.check(self._on_update_checked)
+
+    def _on_update_checked(self, ok: bool) -> None:
+        if ok:
+            self.db.set_meta("last_update_check", str(time.time()))
+
+    def _auto_check_updates(self) -> None:
+        if self._quitting:
+            return
+        self.root.after(3600_000, self._auto_check_updates)
+        if not self.settings.auto_update_check or self.updater.busy or self.updater.state == updates.READY:
+            return
+        try:
+            since = time.time() - float(self.db.get_meta("last_update_check") or 0)
+        except ValueError:
+            since = -1.0
+        if 0 <= since < updates.CHECK_INTERVAL_SECONDS:
+            return  # (a negative age means the clock was set back: check again)
+
+        def _done(ok: bool) -> None:
+            self._on_update_checked(ok)
+            release = self.updater.release
+            # Mention each version once; after that the header button is enough.
+            if release and self.db.get_meta("update_notified") != release.version:
+                self.db.set_meta("update_notified", release.version)
+                self._send_win11_notification(
+                    f"WalkGuard {release.version} is available",
+                    "Open WalkGuard and click the green Update button when it suits you.",
+                )
+
+        self.updater.check(_done, quiet=True)
+
+    def _on_update_downloaded(self) -> None:
+        # The user already asked for "Update and Restart", but never cut off something in progress.
+        if (
+            self.engine.state in TIMER_STATES
+            and self._active_popup is None
+            and not self._has_unsaved_settings()
+        ):
+            self._install_update()
+
+    def _install_update(self) -> None:
+        if self.engine.is_walk_in_progress():
+            messagebox.showinfo("WalkGuard", "A walk is being monitored right now. Update when it's finished.")
+            return
+        if self._has_unsaved_settings() and not messagebox.askyesno(
+            "Unsaved settings", "Your changed settings aren't saved yet and will be lost.\n\nUpdate anyway?",
+            icon="warning",
+        ):
+            return
+        if self.updater.release is None:
+            return
+        self.db.set_meta("update_pending", self.updater.release.version)
+
+        def _done(started: bool) -> None:
+            if started:
+                self._shut_down()
+            else:
+                self.db.set_meta("update_pending", None)
+
+        self.updater.install(_done)
+
+    def _finish_last_update(self) -> None:
+        """First start after an update: say how it went and clear the used installer."""
+        pending = self.db.get_meta("update_pending")
+        if pending is None:
+            return
+        self.db.set_meta("update_pending", None)
+        if updates.is_newer(pending, APP_VERSION):
+            log_error(f"Update to {pending} did not install; details in {self.updater.folder / 'install.log'}")
+            title = f"WalkGuard {pending} wasn't installed"
+            self._update_result = (f"The update to {pending} didn't finish. You can try again.", PALETTE["amber"])
+            body = "You're still on the version you had. You can try again from Settings."
+        else:
+            updates.clean_downloads(self.updater.folder)
+            title = f"WalkGuard is now version {APP_VERSION}"
+            self._update_result = (f"Updated to {APP_VERSION} ✓", PALETTE["green"])
+            body = "Your timer, settings and history were kept."
+        self._render_update_state()
+        self.root.after(1500, lambda: self._send_win11_notification(title, body))
+
     # ---- mini pill
 
     def _open_mini_mode(self) -> None:
@@ -4632,6 +4873,27 @@ class WalkGuardApp:
         self.root.mainloop()
 
 
+def self_test() -> int:
+    """Used by the release build: 0 if everything the packaged app needs is really in it."""
+    global SHOW_EVENT_NAME
+    SHOW_EVENT_NAME += "_selftest"  # never talk to a copy that is really running
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        os.environ[DATA_DIR_ENV] = tmp
+        try:
+            if Image is None or ImageTk is None or pystray is None:
+                raise RuntimeError("Pillow or pystray is missing")
+            ssl.create_default_context()
+            app = WalkGuardApp(start_minimized=True)
+            app.root.update()
+            app._quit_completely()
+            if _log_path().exists():
+                raise RuntimeError(_log_path().read_text(encoding="utf-8"))
+        except Exception:
+            print(traceback.format_exc(), file=sys.stderr)
+            return 1
+    return 0
+
+
 def main() -> None:
     # A --noconsole build has no stdout/stderr; anything writing there would crash.
     if sys.stdout is None:
@@ -4641,17 +4903,21 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="WalkGuard Windows 11 App")
     parser.add_argument("--minimized", action="store_true", help="Start minimized in system tray")
+    parser.add_argument("--self-test", action="store_true", help="Check that this build works, then exit")
     args, _ = parser.parse_known_args()
 
     if tk is None:
         print("Tkinter is not available in this Python environment.", file=sys.stderr)
         sys.exit(1)
 
+    if args.self_test:
+        sys.exit(self_test())
+
     enable_windows_dpi_awareness()
-    acquired, mutex_handle = acquire_single_instance_mutex()
+    acquired, mutex_handle, signalled = become_or_signal_instance()
     if not acquired:
-        # Bring the running copy to the front instead of nagging with a dialog.
-        if signal_existing_instance():
+        # The running copy brings itself to the front; only explain if it didn't react.
+        if signalled:
             return
         root = tk.Tk()
         root.withdraw()
@@ -4662,8 +4928,11 @@ def main() -> None:
         root.destroy()
         return
 
+    show_event = create_show_event()
     try:
         app = WalkGuardApp(start_minimized=args.minimized)
+        close_handle(show_event)  # the app's own listener holds it from here on
+        show_event = None
         app.run()
     except Exception:
         log_error(f"Fatal error\n{traceback.format_exc()}")
@@ -4678,11 +4947,8 @@ def main() -> None:
         except Exception:
             pass
     finally:
-        if IS_WINDOWS and mutex_handle:
-            try:
-                _kernel32().CloseHandle(mutex_handle)
-            except Exception:
-                pass
+        close_handle(show_event)
+        close_handle(mutex_handle)
 
 
 if __name__ == "__main__":
