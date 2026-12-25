@@ -1,11 +1,25 @@
-# WalkGuard — Windows 11 Walk Reminder & Honesty Tracker
+# WalkGuard
 
-A lightweight, zero-dependency Windows 11 desktop app (Python 3.11 + Tkinter + native Win32 APIs + SQLite) that reminds you to take a 15-minute walk every 30 minutes, verifies whether you actually stepped away from your laptop, waits for your return before resetting the 30-minute timer, and tracks every decision in a daily heatmap and honesty analytics dashboard.
+A Windows 11 app that asks you to take a 15-minute walk every 30 minutes, then checks whether you did.
 
-## Quick Start (Windows 11)
-1. Extract `WalkGuard_Win11.zip` to any folder you like.
-2. Double-click **`Launch_WalkGuard.vbs`** (or double-click **`WalkGuard.pyw`** directly) — it runs with no console window.
-3. Want to test the whole flow in ~30 seconds? Go to **History & Settings**, enable **Demo Mode (12s work / 18s walk / 10s snooze)**, and click **Save Settings** (or click **Test Reminder** on the Timer tab).
+Most reminder apps believe you when you click "done". WalkGuard watches for keyboard and mouse activity during the walk, and records a broken promise if you said yes and kept working. A heatmap and an honesty rate show how you are doing over time.
+
+Built with Python, Tkinter, SQLite and the Win32 API. Everything stays on your computer.
+
+## Quick start
+
+You need Windows 11 and Python 3.11 or later.
+
+```powershell
+git clone https://github.com/pranav07V/walk-guard.git
+cd walk-guard
+pip install pystray pillow   # optional: system tray icon
+.\Launch_WalkGuard.vbs
+```
+
+To see the whole flow in about 30 seconds, open **History & Settings**, turn on **Demo Mode** and click **Save Settings**.
+
+To build a standalone `WalkGuard.exe`, run `Build_WalkGuard_Exe.bat`. It appears in `dist\`.
 
 ## How It Works
 - **30-Minute Work Timer**: Counts down while you work, then pops up an always-on-top reminder.
@@ -28,3 +42,12 @@ A lightweight, zero-dependency Windows 11 desktop app (Python 3.11 + Tkinter + n
   - **Honesty Analytics**: Honesty Rate %, Honest Walks, Said "Now" But Didn't (plus average time before caving), Snooze follow-through breakdown, 14-day bar chart, streaks, and one-click CSV export.
 - **Data Storage**: Automatically saved in `%LOCALAPPDATA%\WalkGuard\walkguard.db`.
 - **Windows 11 Startup**: Toggle **Run on Win11 Startup** inside **History & Settings**.
+
+## Tests
+
+```powershell
+pip install pytest
+pytest -q
+```
+
+The timer logic runs against a fake clock and fake idle readings, so the tests finish in about a second.
