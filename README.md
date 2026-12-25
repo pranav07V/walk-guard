@@ -1,6 +1,10 @@
-# WalkGuard — Windows 11 Walk Reminder & Honesty Tracker
+# WalkGuard
 
-A lightweight Windows 11 desktop app (Python 3.11 + Tkinter + native Win32 APIs + SQLite) that reminds you to take a 15-minute walk every 30 minutes, verifies whether you actually stepped away from your laptop, waits for your return before resetting the 30-minute timer, and tracks every decision in a daily heatmap and honesty analytics dashboard.
+A Windows 11 app that asks you to take a 15-minute walk every 30 minutes, then checks whether you did.
+
+Most reminder apps believe you when you click "done". WalkGuard watches for keyboard and mouse activity during the walk, and records a broken promise if you said yes and kept working. A heatmap and an honesty rate show how you are doing over time.
+
+Built with Python, Tkinter, SQLite and the Win32 API. Your walk history stays on your computer.
 
 ## Install
 1. Download **[WalkGuard-Setup.exe](https://github.com/pranav07V/walk-guard/releases/latest/download/WalkGuard-Setup.exe)** and run it. It installs for your user only, so no admin rights are needed.
@@ -35,8 +39,27 @@ WalkGuard asks GitHub once a day whether a newer version is out (you can turn th
 - **Data Storage**: Automatically saved in `%LOCALAPPDATA%\WalkGuard\walkguard.db`.
 - **Windows 11 Startup**: Toggle **Start with Windows** at the bottom of **Settings**.
 
-## Development
-- **Run from source** (Python 3.11): `python -m pip install -r requirements.txt`, then double-click `Launch_WalkGuard.vbs` or `WalkGuard.pyw`.
-- **Tests**: `python -m unittest`
-- **Release a new version**: raise `APP_VERSION` in `WalkGuard.py` and push to `main`. GitHub runs the tests, builds the installer, tries installing and starting it, and publishes the release; installed copies then offer the update. A push that doesn't change the version only runs the tests.
-- **Test build on your own PC** (optional): run `Build_WalkGuard_Exe.bat`. The result is `dist\WalkGuard\WalkGuard.exe`, plus the installer if [Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed.
+## Run from source
+
+You need Windows 11 and Python 3.11 or later.
+
+```powershell
+git clone https://github.com/pranav07V/walk-guard.git
+cd walk-guard
+pip install -r requirements.txt
+.\Launch_WalkGuard.vbs
+```
+
+To make a test build on your own PC, run `Build_WalkGuard_Exe.bat`. The app appears in `dist\WalkGuard\`, plus the installer if [Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed.
+
+## Tests
+
+```powershell
+python -m unittest
+```
+
+The timer logic runs against a fake clock and fake idle readings, and the updater against a small local web server, so the tests take under a minute.
+
+## Release a new version
+
+Raise `APP_VERSION` in `WalkGuard.py` and push to `main`. GitHub runs the tests, builds the installer, tries installing and starting it, and publishes the release; installed copies then offer the update. A push that doesn't change the version only runs the tests.

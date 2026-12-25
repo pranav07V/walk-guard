@@ -1,5 +1,7 @@
-# Built by packaging/build.py or GitHub Actions; released files live on GitHub Releases.
-/build/
-/dist/
 __pycache__/
-*.pyc
+*.py[cod]
+build/
+dist/
+.venv/
+.pytest_cache/
+*.db
